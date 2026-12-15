@@ -1,0 +1,313 @@
+use wtp::{code, frame, Client, Config, ConnectOpts, Error};
+
+fn client() -> Client {
+    Client::new(Config {
+        init_stream_window: 8,
+        init_session_window: 64,
+        ..Config::default()
+    })
+}
+
+fn server_hello(init_stream_window: u32, session_window: u32, max_frame: u32) -> Vec<u8> {
+    let mut payload = Vec::new();
+    frame::put_u16(&mut payload, 1);
+    payload.push(0);
+    frame::put_u16(&mut payload, 0);
+    frame::put_u32(&mut payload, 256);
+    frame::put_u32(&mut payload, init_stream_window);
+    frame::put_u32(&mut payload, session_window);
+    frame::put_u32(&mut payload, max_frame);
+    frame::put_u16(&mut payload, 0);
+    frame::put_varint(&mut payload, 0);
+
+    let mut out = frame::PREFACE.to_vec();
+    frame::put_frame(&mut out, frame::HELLO, 0, 0, &payload);
+    out
+}
+
+/// Parses whatever the client wants to send into (kind, flags, stream, payload).
+fn frames(bytes: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+    let mut buf = bytes;
+    if buf.starts_with(frame::PREFACE) {
+        buf = &buf[frame::PREFACE.len()..];
+    }
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while offset < buf.len() {
+        let (f, used) = frame::parse_frame(&buf[offset..], 1 << 20).unwrap().expect("frame");
+        out.push((f.kind, f.flags, f.stream, f.payload.to_vec()));
+        offset += used;
+    }
+    out
+}
+
+fn ready(init_stream_window: u32, session_window: u32) -> Client {
+    let mut c = client();
+    c.on_bytes(&server_hello(init_stream_window, session_window, 65536)).unwrap();
+    c.take_output();
+    c
+}
+
+#[test]
+fn hello_is_sent_with_a_preface() {
+    let mut c = client();
+    let out = c.take_output();
+    assert!(out.starts_with(frame::PREFACE), "preface must come first");
+    let f = frames(&out);
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].0, frame::HELLO);
+    assert!(!c.is_ready(), "not ready until the server's HELLO arrives");
+    assert_eq!(c.connection_error(), None);
+}
+
+#[test]
+fn open_after_handshake_emits_connect() {
+    let mut c = ready(4096, 65536);
+    assert!(c.is_ready());
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    assert_eq!(id, 1);
+
+    let f = frames(&c.take_output());
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].0, frame::CONNECT);
+    assert_eq!(f[0].2, 1);
+
+    let p = &f[0].3;
+    assert_eq!(p[0], 1, "tcp");
+    assert_eq!(u16::from_le_bytes([p[1], p[2]]), 443);
+    assert_eq!(p[3] as usize, "example.com".len());
+    assert_eq!(&p[4..4 + 11], b"example.com");
+}
+
+#[test]
+fn open_before_hello_is_refused() {
+    let mut c = client();
+    let err = c.open("example.com", 443, ConnectOpts::default()).unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION);
+}
+
+#[test]
+fn write_is_bounded_by_peer_credit_and_resumes_on_window() {
+    let mut c = ready(10, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    assert_eq!(c.write(id, &[7u8; 100]).unwrap(), 10, "accepts only the granted window");
+    let f = frames(&c.take_output());
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].0, frame::DATA);
+    assert_eq!(f[0].3.len(), 10);
+
+    assert_eq!(c.write(id, b"more").unwrap(), 0, "nothing left to spend");
+
+    let mut win = Vec::new();
+    frame::put_u32(&mut win, 90);
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::WINDOW, 0, id, &win);
+    c.on_bytes(&msg).unwrap();
+
+    assert_eq!(c.write(id, &[1u8; 90]).unwrap(), 90);
+    let f = frames(&c.take_output());
+    assert_eq!(f.iter().map(|x| x.3.len()).sum::<usize>(), 90);
+}
+
+#[test]
+fn large_writes_split_at_max_frame() {
+    let mut c = Client::new(Config {
+        max_frame: 4,
+        init_stream_window: 1024,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello(1024, 1024, 4)).unwrap();
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    c.write(id, b"0123456789").unwrap();
+    let f = frames(&c.take_output());
+    assert_eq!(f.len(), 3, "10 bytes at 4 per frame");
+    assert_eq!(f[0].3, b"0123");
+    assert_eq!(f[2].3, b"89");
+}
+
+#[test]
+fn read_grants_window_at_half_consumed() {
+    // Client grants 8 bytes and must top the window up once half is consumed.
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::DATA, 0, id, b"abcd");
+    c.on_bytes(&msg).unwrap();
+    assert_eq!(c.poll().readable, vec![id]);
+
+    let mut buf = [0u8; 16];
+    assert_eq!(c.read(id, &mut buf).unwrap(), 4);
+
+    let f = frames(&c.take_output());
+    assert_eq!(f.len(), 1, "half of the 8-byte window is consumed");
+    assert_eq!(f[0].0, frame::WINDOW);
+    assert_eq!(u32::from_le_bytes([f[0].3[0], f[0].3[1], f[0].3[2], f[0].3[3]]), 4);
+
+    // Window is now 12, half is 6, so another 4 bytes does not trigger an update.
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::DATA, 0, id, b"efgh");
+    c.on_bytes(&msg).unwrap();
+    assert_eq!(c.read(id, &mut buf).unwrap(), 4);
+    assert!(c.take_output().is_empty(), "below half of the new window");
+}
+
+#[test]
+fn peer_exceeding_the_window_is_a_flow_control_error() {
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::DATA, 0, id, &[0u8; 9]);
+    let err = c.on_bytes(&msg).unwrap_err();
+    assert_eq!(err.code, code::FLOW_CONTROL_ERROR);
+}
+
+#[test]
+fn fin_gives_eof_after_the_last_bytes() {
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::DATA, frame::FIN_FLAG, id, b"bye");
+    c.on_bytes(&msg).unwrap();
+
+    let mut buf = [0u8; 8];
+    assert_eq!(c.read(id, &mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"bye");
+    assert_eq!(c.read(id, &mut buf).unwrap(), 0, "eof");
+}
+
+#[test]
+fn reset_is_reported_and_blocks_further_writes() {
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let mut payload = Vec::new();
+    frame::put_u16(&mut payload, code::DEST_REFUSED);
+    payload.push(0);
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::RESET, 0, id, &payload);
+    c.on_bytes(&msg).unwrap();
+
+    assert_eq!(c.poll().closed, vec![(id, code::DEST_REFUSED)]);
+    assert!(c.write(id, b"x").is_err());
+}
+
+#[test]
+fn resolve_round_trip() {
+    let mut c = ready(4096, 65536);
+    let id = c.resolve("example.com").unwrap();
+    let f = frames(&c.take_output());
+    assert_eq!(f[0].0, frame::RESOLVE);
+    assert_eq!(u32::from_le_bytes([f[0].3[0], f[0].3[1], f[0].3[2], f[0].3[3]]), id);
+
+    let mut payload = Vec::new();
+    frame::put_u32(&mut payload, id);
+    payload.push(0);
+    payload.push(1);
+    payload.push(4);
+    frame::put_u32(&mut payload, 60);
+    payload.extend_from_slice(&[93, 184, 216, 34]);
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::RESOLVED, 0, 0, &payload);
+    c.on_bytes(&msg).unwrap();
+
+    let out = c.poll();
+    assert_eq!(out.resolved.len(), 1);
+    assert_eq!(out.resolved[0].addrs[0].1, vec![93, 184, 216, 34]);
+}
+
+#[test]
+fn bad_preface_is_rejected() {
+    let mut c = client();
+    let err = c.on_bytes(b"NOPE/9\r\n").unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION);
+}
+
+#[test]
+fn partial_frames_are_buffered_until_complete() {
+    let mut c = Client::new(Config {
+        init_stream_window: 4096,
+        init_session_window: 65536,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello(4096, 65536, 65536)).unwrap();
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::DATA, 0, id, b"hello world");
+    c.on_bytes(&msg[..5]).unwrap();
+    let mut buf = [0u8; 32];
+    assert!(c.read(id, &mut buf).is_err(), "nothing readable yet");
+
+    c.on_bytes(&msg[5..]).unwrap();
+    assert_eq!(c.read(id, &mut buf).unwrap(), 11);
+    assert_eq!(&buf[..11], b"hello world");
+}
+
+#[test]
+fn unknown_frame_types_are_ignored() {
+    let mut c = ready(4096, 65536);
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, 0x7f, 0, 0, b"whatever");
+    assert!(c.on_bytes(&msg).is_ok());
+    assert!(c.connection_error().is_none());
+}
+
+#[test]
+fn server_may_not_open_streams() {
+    let mut c = ready(4096, 65536);
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::CONNECT, 0, 1, &[1, 0xbb, 0x01, 0]);
+    let err = c.on_bytes(&msg).unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION);
+}
+
+#[test]
+fn ping_is_answered_with_pong() {
+    let mut c = ready(4096, 65536);
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::PING, 0, 0, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    c.on_bytes(&msg).unwrap();
+    let f = frames(&c.take_output());
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].0, frame::PONG);
+    assert_eq!(f[0].3, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[test]
+fn error_frame_sets_connection_error() {
+    let mut c = ready(4096, 65536);
+    let mut payload = Vec::new();
+    frame::put_u16(&mut payload, code::UNAUTHORIZED);
+    payload.push(0);
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::ERROR, 0, 0, &payload);
+    c.on_bytes(&msg).unwrap();
+    assert_eq!(c.connection_error(), Some(code::UNAUTHORIZED));
+}
+
+#[test]
+fn write_after_fin_is_refused() {
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    c.fin(id).unwrap();
+    let err = c.write(id, b"late").unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION);
+}
+
+#[test]
+fn equivalent_errors_compare_equal() {
+    assert_eq!(Error::protocol("x"), Error::protocol("x"));
+}
