@@ -664,3 +664,250 @@ fn goaway_refunds_credit_for_the_streams_it_resets() {
         "the ones above last_stream report the reset"
     );
 }
+
+fn roomy() -> Client {
+    // Windows big enough that readiness, not credit, is what the test exercises.
+    let mut c = Client::new(Config {
+        init_stream_window: 1 << 16,
+        init_session_window: 1 << 20,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello(1 << 16, 1 << 20, 65536)).unwrap();
+    c.take_output();
+    c
+}
+
+#[test]
+fn readable_holds_one_entry_per_stream_not_per_frame() {
+    // The ABI host pattern is read plus take_output, which never polls. One entry
+    // per DATA frame made that pattern grow the readiness list with traffic, so
+    // readiness is a set: 64 frames on one stream is still one ready stream.
+    let mut c = roomy();
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    for _ in 0..64 {
+        c.on_bytes(&one(frame::DATA, 0, id, b"x")).unwrap();
+    }
+
+    assert_eq!(c.poll().readable, vec![id], "one entry, not sixty-four");
+    assert!(
+        c.poll().readable.is_empty(),
+        "a drained readiness set reports nothing twice"
+    );
+}
+
+#[test]
+fn a_read_that_empties_a_stream_takes_it_off_the_ready_set() {
+    let mut c = roomy();
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    c.on_bytes(&one(frame::DATA, 0, id, b"abcd")).unwrap();
+    assert_eq!(c.poll().readable, vec![id]);
+
+    let mut buf = [0u8; 2];
+    assert_eq!(c.read(id, &mut buf).unwrap(), 2);
+    assert_eq!(c.poll().readable, vec![id], "two bytes are still unread");
+
+    assert_eq!(c.read(id, &mut buf).unwrap(), 2);
+    assert!(
+        c.poll().readable.is_empty(),
+        "nothing left to read, nothing ready"
+    );
+}
+
+#[test]
+fn a_finished_stream_stays_ready_until_its_end_is_read() {
+    // A poll-driven host learns about the end of a stream the same way it learns
+    // about bytes: the stream is reported ready, and the read says 0.
+    let mut c = roomy();
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    c.on_bytes(&one(frame::DATA, frame::FIN_FLAG, id, b"bye"))
+        .unwrap();
+
+    let mut buf = [0u8; 8];
+    assert_eq!(c.read(id, &mut buf).unwrap(), 3);
+    assert_eq!(c.poll().readable, vec![id], "the end is still to be read");
+
+    assert_eq!(c.read(id, &mut buf).unwrap(), 0, "end of stream");
+    assert!(c.poll().readable.is_empty(), "the end has been delivered");
+}
+
+#[test]
+fn events_a_host_never_takes_do_not_grow_without_bound() {
+    // Every queue the host drains is something the peer or the host can add to
+    // forever. They are capped at the stream limit, keeping the newest.
+    let mut c = Client::new(Config {
+        max_streams: 2,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello(4096, 65536, 65536)).unwrap();
+    c.take_output();
+
+    for _ in 0..10 {
+        let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+        c.reset(id, code::INTERNAL).unwrap();
+    }
+    for want in 1..=10 {
+        let mut payload = Vec::new();
+        frame::put_u32(&mut payload, want);
+        payload.push(0); // ok
+        payload.push(0); // no addresses
+        c.on_bytes(&one(frame::RESOLVED, 0, 0, &payload)).unwrap();
+    }
+
+    let out = c.poll();
+    assert_eq!(out.closed.len(), 2, "capped at the stream limit");
+    assert_eq!(out.closed[1].0, 10, "the newest close is the one kept");
+    assert_eq!(out.resolved.len(), 2, "capped at the stream limit");
+    assert_eq!(
+        out.resolved[1].id, 10,
+        "the newest resolution is the one kept"
+    );
+}
+
+/// The options of a CONNECT payload, parsed the way a relay would: it has to
+/// walk exactly the bytes the header accounts for.
+fn connect_options(payload: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut o = 3; // proto, port
+    let host_len = payload[o] as usize;
+    o += 1 + host_len;
+    let (len, used) = frame::get_varint(&payload[o..]).unwrap();
+    o += used;
+    let end = o + len as usize;
+    let mut out = Vec::new();
+    while o < end {
+        let kind = payload[o];
+        let n = payload[o + 1] as usize;
+        out.push((kind, payload[o + 2..o + 2 + n].to_vec()));
+        o += 2 + n;
+    }
+    assert_eq!(o, end, "the option lengths must account for every byte");
+    out
+}
+
+#[test]
+fn connect_options_round_trip_with_their_lengths() {
+    let mut c = ready(4096, 65536);
+    let opts = ConnectOpts {
+        ip: Some(vec![127, 0, 0, 1]),
+        weight: Some(255),
+        tag: Some("audit".to_string()),
+    };
+    c.open("example.com", 443, opts).unwrap();
+
+    let f = frames(&c.take_output());
+    assert_eq!(f[0].0, frame::CONNECT);
+    assert_eq!(
+        connect_options(&f[0].3),
+        vec![
+            (0x01, vec![127, 0, 0, 1]),
+            (0x02, vec![255]),
+            (0x04, vec![5, b'a', b'u', b'd', b'i', b't']),
+        ]
+    );
+}
+
+#[test]
+fn connect_tag_over_64_bytes_is_refused_not_wrapped() {
+    // §12 bounds a tag at 64 bytes. 255 was the length that wrapped its option
+    // header to 0 and left the tag's bytes behind as further options.
+    let mut c = ready(4096, 65536);
+    assert!(
+        c.open(
+            "example.com",
+            443,
+            ConnectOpts {
+                tag: Some("t".repeat(64)),
+                ..Default::default()
+            }
+        )
+        .is_ok(),
+        "64 bytes is the limit, so it is allowed"
+    );
+
+    for len in [65usize, 255] {
+        let err = c
+            .open(
+                "example.com",
+                443,
+                ConnectOpts {
+                    tag: Some("t".repeat(len)),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, code::PROTOCOL_VIOLATION, "{len}-byte tag");
+    }
+}
+
+#[test]
+fn connect_ip_of_the_wrong_width_is_refused_not_wrapped() {
+    // §4.2: an address literal is 4 or 16 bytes. 256 wrapped to a zero-length
+    // option whose header then disagreed with the 256 bytes behind it.
+    let mut c = ready(4096, 65536);
+    for width in [4usize, 16] {
+        assert!(
+            c.open(
+                "example.com",
+                443,
+                ConnectOpts {
+                    ip: Some(vec![0x7f; width]),
+                    ..Default::default()
+                }
+            )
+            .is_ok(),
+            "{width} bytes is an address"
+        );
+    }
+    for width in [0usize, 5, 15, 256] {
+        let err = c
+            .open(
+                "example.com",
+                443,
+                ConnectOpts {
+                    ip: Some(vec![0; width]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, code::PROTOCOL_VIOLATION, "{width}-byte ip");
+    }
+}
+
+#[test]
+fn connect_weight_of_zero_is_refused() {
+    let mut c = ready(4096, 65536);
+    let err = c
+        .open(
+            "example.com",
+            443,
+            ConnectOpts {
+                weight: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION);
+}
+
+#[test]
+fn a_refused_connect_spends_no_stream_id_and_sends_nothing() {
+    let mut c = ready(4096, 65536);
+    let err = c
+        .open(
+            "example.com",
+            443,
+            ConnectOpts {
+                tag: Some("t".repeat(65)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION);
+    assert!(c.take_output().is_empty(), "no frame left for the relay");
+
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    assert_eq!(id, 1, "the refused attempt must not consume an id");
+}
