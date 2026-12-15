@@ -88,9 +88,9 @@ impl Client {
                     .map(|(id, _)| *id)
                     .collect();
                 for id in gone {
-                    if let Some(s) = self.streams.get_mut(&id) {
-                        s.reset = Some(c);
-                    }
+                    // Same discard as a RESET: the bytes in the buffer will never
+                    // be read, so the session window gets them back.
+                    self.finish(id, Some(c));
                     self.closed.push((id, c));
                 }
                 Ok(())
@@ -136,31 +136,47 @@ impl Client {
     fn on_data(&mut self, id: StreamId, flags: u8, payload: &[u8]) -> Result<()> {
         // Connection-level credit is spent on arrival, exactly like the stream
         // window: the remaining budget is what the peer may still send.
-        if payload.len() as u32 > self.session_recv_window {
+        let len = payload.len() as u32;
+        if len > self.session_recv_window {
             return Err(Error::new(
                 code::FLOW_CONTROL_ERROR,
                 "peer exceeded the connection window",
             ));
         }
-        self.session_recv_window -= payload.len() as u32;
 
-        let Some(s) = self.streams.get_mut(&id) else {
-            return Err(Error::new(code::INVALID_STREAM, "data on unknown stream"));
-        };
         let fin = flags & frame::FIN_FLAG != 0;
-        s.accept(payload, fin)?;
+        let done = {
+            let Some(s) = self.streams.get_mut(&id) else {
+                return Err(Error::new(code::INVALID_STREAM, "data on unknown stream"));
+            };
+            // `accept` is atomic: it charges the stream window only once its
+            // checks pass, so a rejected frame leaves both windows untouched.
+            s.accept(payload, fin)?;
+            s.is_done()
+        };
+        self.session_recv_window -= len;
+
         if !payload.is_empty() || fin {
             self.readable.push(id);
+        }
+        if done {
+            self.finish(id, None);
         }
         Ok(())
     }
 
     fn on_fin(&mut self, id: StreamId) -> Result<()> {
-        let Some(s) = self.streams.get_mut(&id) else {
-            return Err(Error::new(code::INVALID_STREAM, "fin on unknown stream"));
+        let done = {
+            let Some(s) = self.streams.get_mut(&id) else {
+                return Err(Error::new(code::INVALID_STREAM, "fin on unknown stream"));
+            };
+            s.fin_recv = true;
+            s.is_done()
         };
-        s.fin_recv = true;
         self.readable.push(id);
+        if done {
+            self.finish(id, None);
+        }
         Ok(())
     }
 
@@ -194,9 +210,9 @@ impl Client {
     fn on_reset(&mut self, id: StreamId, payload: &[u8]) -> Result<()> {
         let mut o = 0usize;
         let c = frame::get_u16(payload, &mut o)?;
-        if let Some(s) = self.streams.get_mut(&id) {
-            s.reset = Some(c);
-        }
+        // §4.4 discards whatever the stream buffered; the credit for it goes back
+        // to the session window here rather than never.
+        self.finish(id, Some(c));
         self.closed.push((id, c));
         Ok(())
     }

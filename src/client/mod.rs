@@ -7,6 +7,8 @@
 mod inbound;
 mod messages;
 mod stream;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 
@@ -87,6 +89,11 @@ pub struct Client {
     pub(crate) hello_sent: bool,
     pub(crate) hello_recv: bool,
     pub(crate) streams: BTreeMap<StreamId, Stream>,
+    /// Streams that have ended and are no longer in the table, with how they
+    /// ended: `None` for a clean close, `Some(code)` for a reset. A read is
+    /// answered from here once, for the end of a stream the host has not seen
+    /// yet, and then the entry is dropped.
+    pub(crate) finished: BTreeMap<StreamId, Option<u16>>,
     pub(crate) next_stream: StreamId,
     pub(crate) next_resolve: u32,
     pub(crate) session_send_window: i64,
@@ -119,6 +126,7 @@ impl Client {
             hello_sent: false,
             hello_recv: false,
             streams: BTreeMap::new(),
+            finished: BTreeMap::new(),
             next_stream: 1,
             next_resolve: 1,
             readable: Vec::new(),
@@ -180,6 +188,8 @@ impl Client {
         if !self.hello_recv {
             return Err(Error::protocol("CONNECT before HELLO"));
         }
+        // `streams` holds live streams only; a closed one releases its slot in
+        // `finish`, so this is the concurrent count, not the lifetime count.
         if self.streams.len() as u32 >= self.peer_max_streams {
             return Err(Error::new(code::STREAM_LIMIT, "stream limit reached"));
         }
@@ -200,21 +210,27 @@ impl Client {
     /// retries the remainder; nothing is buffered invisibly.
     pub fn write(&mut self, id: StreamId, data: &[u8]) -> Result<usize> {
         let Some(s) = self.streams.get_mut(&id) else {
-            return Err(Error::new(code::INVALID_STREAM, "unknown stream"));
+            return Err(self.ended_error(id));
         };
         if s.fin_sent {
             return Err(Error::protocol("write after fin"));
         }
-        if s.is_reset() {
-            return Err(Error::protocol("write after reset"));
-        }
-
         let n = data.len().min(s.credit(self.session_send_window));
         s.enqueue(&data[..n]);
         s.charge(n);
         self.session_send_window -= n as i64;
         self.flush(id);
         Ok(n)
+    }
+
+    /// Why a stream is no longer writable: the code it was reset with, or a
+    /// plain close, or nothing at all if the id was never opened.
+    fn ended_error(&self, id: StreamId) -> Error {
+        match self.finished.get(&id) {
+            Some(Some(c)) => Error::new(*c, "stream reset"),
+            Some(None) => Error::protocol("write after fin"),
+            None => Error::new(code::INVALID_STREAM, "unknown stream"),
+        }
     }
 
     /// Moves queued bytes into the output buffer. Credit was charged on write, so
@@ -233,49 +249,93 @@ impl Client {
     /// Copies up to `out.len()` bytes. `Ok(0)` means end of stream.
     pub fn read(&mut self, id: StreamId, out: &mut [u8]) -> Result<usize> {
         let Some(s) = self.streams.get_mut(&id) else {
-            return Err(Error::new(code::INVALID_STREAM, "unknown stream"));
+            return self.read_finished(id);
         };
         let n = s.read_into(out)?;
-        if let Some(delta) = s.window_delta() {
+        let delta = s.window_delta();
+        let done = s.is_done();
+        if let Some(delta) = delta {
             frame::put_frame(&mut self.out, frame::WINDOW, 0, id, &delta.to_le_bytes());
         }
 
-        // Connection-level credit. Without this the peer's session window drains
-        // to zero and it stops sending entirely, no matter what the per-stream
-        // windows say. It is the deadlock that only appears after ~8 MiB.
-        if n > 0 {
-            self.session_recv_consumed += n as u32;
-            // Half of what remains, never half of everything ever granted: a
-            // cumulative threshold outgrows the sender's budget and both ends
-            // end up waiting (the same mistake the stream window had).
-            let half = (self.session_recv_window / 2).max(1);
-            if self.session_recv_consumed >= half {
-                let delta = self.session_recv_consumed;
-                self.session_recv_consumed = 0;
-                self.session_recv_window += delta;
-                frame::put_frame(&mut self.out, frame::WINDOW, 0, 0, &delta.to_le_bytes());
-            }
+        // Connection-level credit, on the same ledger a discard uses. Without it
+        // the peer's session window drains to zero and it stops sending entirely,
+        // no matter what the per-stream windows say. It is the deadlock that only
+        // appears after ~8 MiB.
+        self.release_credit(n);
+        if done {
+            self.finish(id, None);
         }
         Ok(n)
     }
 
+    /// Answers a read on a stream that has already left the table: the end once,
+    /// then the id is simply unknown.
+    fn read_finished(&mut self, id: StreamId) -> Result<usize> {
+        match self.finished.remove(&id) {
+            Some(None) => Ok(0),
+            Some(Some(c)) => Err(Error::new(c, "stream reset")),
+            None => Err(Error::new(code::INVALID_STREAM, "unknown stream")),
+        }
+    }
+
+    /// The one place credit is returned to the peer. Bytes reach it because the
+    /// application read them or because they were discarded, and never twice:
+    /// a discarded buffer is cleared by `Stream::discard` in the same call.
+    ///
+    /// Invariant, true after every operation: `session_recv_window +
+    /// session_recv_consumed + buffered == cfg.init_session_window`, where
+    /// `buffered` is the unread bytes in live streams.
+    pub(crate) fn release_credit(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.session_recv_consumed += n as u32;
+        // Half of what remains, never half of everything ever granted: a
+        // cumulative threshold outgrows the sender's budget and both ends
+        // end up waiting (the same mistake the stream window had).
+        let half = (self.session_recv_window / 2).max(1);
+        if self.session_recv_consumed >= half {
+            let delta = self.session_recv_consumed;
+            self.session_recv_consumed = 0;
+            self.session_recv_window += delta;
+            frame::put_frame(&mut self.out, frame::WINDOW, 0, 0, &delta.to_le_bytes());
+        }
+    }
+
+    /// Retires a stream: its slot in the table, its receive buffer, and the share
+    /// of the session window that buffer was holding. `code` is how it ended, for
+    /// the one read that still gets an answer.
+    pub(crate) fn finish(&mut self, id: StreamId, code: Option<u16>) {
+        if let Some(mut s) = self.streams.remove(&id) {
+            let discarded = s.discard();
+            self.release_credit(discarded);
+            self.finished.insert(id, code);
+        }
+    }
+
     pub fn fin(&mut self, id: StreamId) -> Result<()> {
         let Some(s) = self.streams.get_mut(&id) else {
-            return Err(Error::new(code::INVALID_STREAM, "unknown stream"));
+            return Err(self.ended_error(id));
         };
         if s.fin_sent {
             return Ok(());
         }
         s.fin_sent = true;
+        let done = s.is_done();
         self.flush(id);
         frame::put_frame(&mut self.out, frame::FIN, 0, id, &[]);
+        if done {
+            self.finish(id, None);
+        }
         Ok(())
     }
 
     pub fn reset(&mut self, id: StreamId, code: u16) -> Result<()> {
-        if self.streams.remove(&id).is_none() {
-            return Err(Error::new(code::INVALID_STREAM, "unknown stream"));
+        if !self.streams.contains_key(&id) {
+            return Err(self.ended_error(id));
         }
+        self.finish(id, Some(code));
         let payload = messages::reset_payload(code);
         frame::put_frame(&mut self.out, frame::RESET, 0, id, &payload);
         self.closed.push((id, code));

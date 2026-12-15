@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A stream releases its slot when it closes: both `FIN`s exchanged and its
+  receive buffer drained, or a `RESET` from either side. `STREAM_LIMIT` counts
+  concurrent streams again instead of every stream the connection ever opened.
+- Credit for bytes that are discarded rather than read — a `RESET`, a local
+  reset, or a `GOAWAY` that implicitly resets a stream — is returned to the
+  session window at discard time, so one reset stream no longer starves the
+  connection of credit.
+
+The wire did not change: no frame, field or vector moved.
+
 ## 1.1.0 — 2026-12-15
 
 The crate's first release as its own repository, extracted from

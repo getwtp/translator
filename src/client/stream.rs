@@ -12,7 +12,6 @@ pub struct Stream {
     recv_consumed: u32,
     pub fin_sent: bool,
     pub fin_recv: bool,
-    pub reset: Option<u16>,
 }
 
 impl Stream {
@@ -25,12 +24,30 @@ impl Stream {
             recv_consumed: 0,
             fin_sent: false,
             fin_recv: false,
-            reset: None,
         }
     }
 
-    pub fn is_reset(&self) -> bool {
-        self.reset.is_some()
+    /// True once the stream can carry nothing more in either direction: both
+    /// `FIN`s have been exchanged and nothing the peer sent is still unread. A
+    /// reset stream never waits for this; it leaves the table immediately. A
+    /// done stream holds no slot and no credit.
+    pub fn is_done(&self) -> bool {
+        self.fin_sent && self.fin_recv && self.rx.is_empty()
+    }
+
+    /// Test-only view of the receive ledger: the credit the peer still has with
+    /// us, the bytes released since the last grant, and the bytes held unread.
+    #[cfg(test)]
+    pub fn recv_ledger(&self) -> (u32, u32, usize) {
+        (self.recv_window, self.recv_consumed, self.rx.len())
+    }
+
+    /// Throws away received bytes that will never be read, returning how many.
+    /// The caller hands the same count back to the session window.
+    pub fn discard(&mut self) -> usize {
+        let n = self.rx.len();
+        self.rx.clear();
+        n
     }
 
     pub fn has_pending(&self) -> bool {
@@ -82,9 +99,6 @@ impl Stream {
 
     /// Copies into `out`. `Ok(0)` means end of stream; `would_block` means wait.
     pub fn read_into(&mut self, out: &mut [u8]) -> Result<usize> {
-        if let Some(c) = self.reset {
-            return Err(Error::new(c, "stream reset"));
-        }
         let n = out.len().min(self.rx.len());
         if n == 0 {
             return if self.fin_recv {
