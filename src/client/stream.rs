@@ -12,6 +12,9 @@ pub struct Stream {
     recv_consumed: u32,
     pub fin_sent: bool,
     pub fin_recv: bool,
+    /// Set once a read has answered `Ok(0)`: the end of the stream has been
+    /// handed to the application, so the stream stops being readable.
+    pub eof_seen: bool,
 }
 
 impl Stream {
@@ -24,6 +27,7 @@ impl Stream {
             recv_consumed: 0,
             fin_sent: false,
             fin_recv: false,
+            eof_seen: false,
         }
     }
 
@@ -33,6 +37,13 @@ impl Stream {
     /// done stream holds no slot and no credit.
     pub fn is_done(&self) -> bool {
         self.fin_sent && self.fin_recv && self.rx.is_empty()
+    }
+
+    /// True when a read would not block: bytes are buffered, or the peer's end
+    /// of stream is there to be read. Once the end has been read, nothing is
+    /// left to be ready about.
+    pub fn is_readable(&self) -> bool {
+        !self.rx.is_empty() || (self.fin_recv && !self.eof_seen)
     }
 
     /// Test-only view of the receive ledger: the credit the peer still has with
@@ -102,6 +113,7 @@ impl Stream {
         let n = out.len().min(self.rx.len());
         if n == 0 {
             return if self.fin_recv {
+                self.eof_seen = true;
                 Ok(0)
             } else {
                 Err(Error::would_block())

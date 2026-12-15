@@ -10,7 +10,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::frame;
 use crate::{code, Error, Result};
@@ -92,7 +92,9 @@ pub struct Client {
     /// Streams that have ended and are no longer in the table, with how they
     /// ended: `None` for a clean close, `Some(code)` for a reset. A read is
     /// answered from here once, for the end of a stream the host has not seen
-    /// yet, and then the entry is dropped.
+    /// yet, and then the entry is dropped. Capped like the event queues in
+    /// `event_cap`, because a host that stops reading is free to close streams
+    /// forever.
     pub(crate) finished: BTreeMap<StreamId, Option<u16>>,
     pub(crate) next_stream: StreamId,
     pub(crate) next_resolve: u32,
@@ -104,7 +106,10 @@ pub struct Client {
     pub(crate) peer_init_stream_window: u32,
     pub(crate) peer_max_streams: u32,
     pub(crate) peer_max_frame: u32,
-    pub(crate) readable: Vec<StreamId>,
+    /// Streams a read would not block on: bytes are buffered, or an end of stream
+    /// is waiting to be read. A set, so a frame can only ever make a stream
+    /// readable once however many times it arrives.
+    pub(crate) readable: BTreeSet<StreamId>,
     pub(crate) closed: Vec<(StreamId, u16)>,
     pub(crate) resolved: Vec<Resolved>,
     pub(crate) conn_error: Option<u16>,
@@ -129,7 +134,7 @@ impl Client {
             finished: BTreeMap::new(),
             next_stream: 1,
             next_resolve: 1,
-            readable: Vec::new(),
+            readable: BTreeSet::new(),
             closed: Vec::new(),
             resolved: Vec::new(),
             conn_error: None,
@@ -173,10 +178,47 @@ impl Client {
     pub fn poll(&mut self) -> Output {
         Output {
             to_send: self.take_output(),
-            readable: std::mem::take(&mut self.readable),
+            readable: self.take_readable(usize::MAX),
             closed: std::mem::take(&mut self.closed),
             resolved: std::mem::take(&mut self.resolved),
         }
+    }
+
+    /// Takes at most `max` ready stream ids, ascending, leaving the rest for the
+    /// next poll. A host with a small buffer loses nothing.
+    pub fn take_readable(&mut self, max: usize) -> Vec<StreamId> {
+        let ids: Vec<StreamId> = self.readable.iter().copied().take(max).collect();
+        for id in &ids {
+            self.readable.remove(id);
+        }
+        ids
+    }
+
+    /// How many undelivered events may pile up before the oldest is dropped.
+    /// Every queue here is something the peer or the host can add to without the
+    /// host ever draining it, so none of them may grow with traffic: the
+    /// configured stream limit is how many streams this connection may hold at
+    /// once, which is how far behind a draining host can be.
+    fn event_cap(&self) -> usize {
+        self.cfg.max_streams.max(1) as usize
+    }
+
+    /// Queues a closed stream for the host, dropping the oldest past the cap.
+    pub(crate) fn push_closed(&mut self, id: StreamId, code: u16) {
+        let cap = self.event_cap();
+        if self.closed.len() >= cap {
+            self.closed.remove(0);
+        }
+        self.closed.push((id, code));
+    }
+
+    /// Queues a resolution result for the host, dropping the oldest past the cap.
+    pub(crate) fn push_resolved(&mut self, resolved: Resolved) {
+        let cap = self.event_cap();
+        if self.resolved.len() >= cap {
+            self.resolved.remove(0);
+        }
+        self.resolved.push(resolved);
     }
 
     pub fn open(&mut self, host: &str, port: u16, opts: ConnectOpts) -> Result<StreamId> {
@@ -253,6 +295,10 @@ impl Client {
         };
         let n = s.read_into(out)?;
         let delta = s.window_delta();
+        // A read is what drains a stream, so it is also what takes the stream off
+        // the readiness set. A set that only ever shrank in `poll` grows with
+        // traffic under the ABI's read + take_output pattern, which never polls.
+        let ready = s.is_readable();
         let done = s.is_done();
         if let Some(delta) = delta {
             frame::put_frame(&mut self.out, frame::WINDOW, 0, id, &delta.to_le_bytes());
@@ -265,6 +311,13 @@ impl Client {
         self.release_credit(n);
         if done {
             self.finish(id, None);
+        }
+        if !ready {
+            self.readable.remove(&id);
+        } else {
+            // Still bytes behind: the stream stays ready, and a set makes saying
+            // so again free.
+            self.readable.insert(id);
         }
         Ok(n)
     }
@@ -310,6 +363,12 @@ impl Client {
         if let Some(mut s) = self.streams.remove(&id) {
             let discarded = s.discard();
             self.release_credit(discarded);
+            self.readable.remove(&id);
+            if self.finished.len() >= self.event_cap() {
+                // Oldest first: the answer a host is about to ask for is the one
+                // for the stream that just ended.
+                self.finished.pop_first();
+            }
             self.finished.insert(id, code);
         }
     }
@@ -338,7 +397,7 @@ impl Client {
         self.finish(id, Some(code));
         let payload = messages::reset_payload(code);
         frame::put_frame(&mut self.out, frame::RESET, 0, id, &payload);
-        self.closed.push((id, code));
+        self.push_closed(id, code);
         Ok(())
     }
 

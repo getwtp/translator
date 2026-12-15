@@ -91,7 +91,7 @@ impl Client {
                     // Same discard as a RESET: the bytes in the buffer will never
                     // be read, so the session window gets them back.
                     self.finish(id, Some(c));
-                    self.closed.push((id, c));
+                    self.push_closed(id, c);
                 }
                 Ok(())
             }
@@ -103,12 +103,12 @@ impl Client {
             }
             frame::RESOLVED => {
                 let resolved = parse_resolved(payload)?;
-                self.resolved.push(resolved);
+                self.push_resolved(resolved);
                 Ok(())
             }
             frame::DATAGRAM => {
                 // Reserved in v1: reject the stream, keep the connection.
-                self.closed.push((stream, code::BLOCKED_BY_POLICY));
+                self.push_closed(stream, code::BLOCKED_BY_POLICY);
                 Ok(())
             }
             frame::CONNECT => Err(Error::protocol("the relay may not open streams")),
@@ -157,7 +157,7 @@ impl Client {
         self.session_recv_window -= len;
 
         if !payload.is_empty() || fin {
-            self.readable.push(id);
+            self.readable.insert(id);
         }
         if done {
             self.finish(id, None);
@@ -173,7 +173,7 @@ impl Client {
             s.fin_recv = true;
             s.is_done()
         };
-        self.readable.push(id);
+        self.readable.insert(id);
         if done {
             self.finish(id, None);
         }
@@ -213,7 +213,7 @@ impl Client {
         // §4.4 discards whatever the stream buffered; the credit for it goes back
         // to the session window here rather than never.
         self.finish(id, Some(c));
-        self.closed.push((id, c));
+        self.push_closed(id, c);
         Ok(())
     }
 }
