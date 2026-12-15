@@ -179,8 +179,8 @@ impl Client {
         Output {
             to_send: self.take_output(),
             readable: self.take_readable(usize::MAX),
-            closed: std::mem::take(&mut self.closed),
-            resolved: std::mem::take(&mut self.resolved),
+            closed: self.take_closed(usize::MAX),
+            resolved: self.take_resolved(usize::MAX),
         }
     }
 
@@ -192,6 +192,34 @@ impl Client {
             self.readable.remove(id);
         }
         ids
+    }
+
+    /// How many streams are waiting to be reported ready.
+    pub fn pending_readable(&self) -> usize {
+        self.readable.len()
+    }
+
+    /// How many closed streams are waiting to be reported.
+    pub fn pending_closed(&self) -> usize {
+        self.closed.len()
+    }
+
+    /// The resolution results waiting to be reported.
+    pub fn pending_resolved(&self) -> &[Resolved] {
+        &self.resolved
+    }
+
+    /// Takes at most `max` closed streams, oldest first, leaving the rest queued.
+    pub fn take_closed(&mut self, max: usize) -> Vec<(StreamId, u16)> {
+        let n = self.closed.len().min(max);
+        self.closed.drain(..n).collect()
+    }
+
+    /// Takes at most `max` resolution results, oldest first, leaving the rest
+    /// queued.
+    pub fn take_resolved(&mut self, max: usize) -> Vec<Resolved> {
+        let n = self.resolved.len().min(max);
+        self.resolved.drain(..n).collect()
     }
 
     /// How many undelivered events may pile up before the oldest is dropped.
