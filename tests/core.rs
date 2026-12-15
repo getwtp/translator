@@ -197,6 +197,40 @@ fn window_credits_are_not_lost_over_a_long_transfer() {
 }
 
 #[test]
+fn connection_credit_is_topped_up_too() {
+    // Regression: with only per-stream credit, the peer's session window drains
+    // to zero after init_session_window bytes and it stops sending for good.
+    let mut c = Client::new(Config {
+        init_stream_window: 1 << 20,
+        init_session_window: 4096,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello(1 << 20, 1 << 20, 65536)).unwrap();
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let mut buf = [0u8; 4096];
+    let mut session_credit = 0u32;
+    for _ in 0..40 {
+        let mut msg = Vec::new();
+        frame::put_frame(&mut msg, frame::DATA, 0, id, &[0u8; 1024]);
+        c.on_bytes(&msg).unwrap();
+        while c.read(id, &mut buf).is_ok() {}
+
+        for (kind, _, stream, payload) in frames(&c.take_output()) {
+            if kind == frame::WINDOW && stream == 0 {
+                session_credit +=
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            }
+        }
+    }
+    assert!(
+        session_credit >= 20_000,
+        "session window never refilled, got {session_credit}"
+    );
+}
+
+#[test]
 fn peer_exceeding_the_window_is_a_flow_control_error() {
     let mut c = ready(4096, 65536);
     let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
