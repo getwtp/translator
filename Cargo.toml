@@ -1,6 +1,6 @@
 [package]
 name = "wtp"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "WTP v1 core: the only implementation of the Wayfarer Transport Protocol"
 license = "AGPL-3.0-only"
