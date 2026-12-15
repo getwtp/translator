@@ -78,9 +78,24 @@ impl Client {
             }
             frame::PONG => Ok(()),
             frame::GOAWAY => {
-                let (_, mut o) = frame::get_varint(payload)?;
+                let (last_stream, mut o) = frame::get_varint(payload)?;
                 let c = frame::get_u16(payload, &mut o)?;
                 self.conn_error = Some(c);
+                // Streams above `last_stream` were never processed by the peer.
+                // The spec makes them implicitly reset here, so an application
+                // holding one learns through read or write rather than waiting.
+                let gone: Vec<StreamId> = self
+                    .streams
+                    .iter()
+                    .filter(|(id, _)| **id > last_stream)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in gone {
+                    if let Some(s) = self.streams.get_mut(&id) {
+                        s.reset = Some(c);
+                    }
+                    self.closed.push((id, c));
+                }
                 Ok(())
             }
             frame::ERROR => {

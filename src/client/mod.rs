@@ -172,6 +172,11 @@ impl Client {
     }
 
     pub fn open(&mut self, host: &str, port: u16, opts: ConnectOpts) -> Result<StreamId> {
+        if let Some(c) = self.conn_error {
+            // After ERROR or GOAWAY the connection is going away: the spec says
+            // no new streams, so refuse here instead of sending a doomed CONNECT.
+            return Err(Error::new(c, "connection closed"));
+        }
         if !self.hello_recv {
             return Err(Error::protocol("CONNECT before HELLO"));
         }

@@ -402,6 +402,39 @@ fn error_frame_sets_connection_error() {
 }
 
 #[test]
+fn goaway_sets_the_error_resets_streams_past_last_and_refuses_new_ones() {
+    // GOAWAY's last_stream is a promise: streams at or below it are still
+    // served, streams above it were never processed and are implicitly reset,
+    // and no new stream may be opened on a draining connection.
+    let mut c = ready(4096, 65536);
+    let one = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    let two = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    let three = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let mut payload = Vec::new();
+    frame::put_varint(&mut payload, two);
+    frame::put_u16(&mut payload, code::THROTTLED);
+    payload.extend_from_slice(&[0]); // empty reason
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::GOAWAY, 0, 0, &payload);
+    c.on_bytes(&msg).unwrap();
+
+    assert_eq!(c.connection_error(), Some(code::THROTTLED));
+    let mut buf = [0u8; 16];
+    assert!(c.write(one, b"still here").is_ok());
+    assert!(c.write(two, b"still here").is_ok());
+    assert!(c.write(three, b"nope").is_err());
+    assert_eq!(c.read(three, &mut buf).unwrap_err().code, code::THROTTLED);
+    assert_eq!(
+        c.open("example.com", 443, ConnectOpts::default())
+            .unwrap_err()
+            .code,
+        code::THROTTLED
+    );
+}
+
+#[test]
 fn write_after_fin_is_refused() {
     let mut c = ready(4096, 65536);
     let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
