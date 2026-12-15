@@ -90,6 +90,10 @@ pub struct Client {
     pub(crate) next_stream: StreamId,
     pub(crate) next_resolve: u32,
     pub(crate) session_send_window: i64,
+    /// Credit the peer still has for the whole connection.
+    pub(crate) session_recv_window: u32,
+    /// Bytes consumed across all streams since the last connection-level grant.
+    pub(crate) session_recv_consumed: u32,
     pub(crate) peer_init_stream_window: u32,
     pub(crate) peer_max_streams: u32,
     pub(crate) peer_max_frame: u32,
@@ -106,6 +110,8 @@ impl Client {
             peer_max_streams: 0,
             peer_max_frame: cfg.max_frame,
             session_send_window: 0,
+            session_recv_window: cfg.init_session_window,
+            session_recv_consumed: 0,
             cfg,
             out: Vec::new(),
             inbuf: Vec::new(),
@@ -227,6 +233,23 @@ impl Client {
         let n = s.read_into(out)?;
         if let Some(delta) = s.window_delta() {
             frame::put_frame(&mut self.out, frame::WINDOW, 0, id, &delta.to_le_bytes());
+        }
+
+        // Connection-level credit. Without this the peer's session window drains
+        // to zero and it stops sending entirely, no matter what the per-stream
+        // windows say. It is the deadlock that only appears after ~8 MiB.
+        if n > 0 {
+            self.session_recv_consumed += n as u32;
+            // Half of what remains, never half of everything ever granted: a
+            // cumulative threshold outgrows the sender's budget and both ends
+            // end up waiting (the same mistake the stream window had).
+            let half = (self.session_recv_window / 2).max(1);
+            if self.session_recv_consumed >= half {
+                let delta = self.session_recv_consumed;
+                self.session_recv_consumed = 0;
+                self.session_recv_window += delta;
+                frame::put_frame(&mut self.out, frame::WINDOW, 0, 0, &delta.to_le_bytes());
+            }
         }
         Ok(n)
     }

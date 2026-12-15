@@ -122,6 +122,16 @@ impl Client {
     }
 
     fn on_data(&mut self, id: StreamId, flags: u8, payload: &[u8]) -> Result<()> {
+        // Connection-level credit is spent on arrival, exactly like the stream
+        // window: the remaining budget is what the peer may still send.
+        if payload.len() as u32 > self.session_recv_window {
+            return Err(Error::new(
+                code::FLOW_CONTROL_ERROR,
+                "peer exceeded the connection window",
+            ));
+        }
+        self.session_recv_window -= payload.len() as u32;
+
         let Some(s) = self.streams.get_mut(&id) else {
             return Err(Error::new(code::INVALID_STREAM, "data on unknown stream"));
         };
