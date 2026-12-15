@@ -57,6 +57,11 @@ pub fn parse_hello(payload: &[u8]) -> Result<PeerHello> {
 }
 
 /// `CONNECT` payload: proto, port, host, then TLV options.
+///
+/// Every option is length-prefixed with one byte, so every value is checked
+/// against that byte here. A value that does not fit is an error the caller can
+/// see, never a wrapped length that makes the relay read the value's bytes as
+/// further options.
 pub fn connect_payload(host: &str, port: u16, opts: &ConnectOpts) -> Result<Vec<u8>> {
     let mut p = Vec::new();
     p.push(1); // tcp
@@ -65,26 +70,54 @@ pub fn connect_payload(host: &str, port: u16, opts: &ConnectOpts) -> Result<Vec<
 
     let mut tlvs = Vec::new();
     if let Some(ip) = &opts.ip {
-        tlvs.push(0x01);
-        tlvs.push(ip.len() as u8);
-        tlvs.extend_from_slice(ip);
+        // §4.2: an address literal is 4 or 16 bytes, nothing else.
+        if ip.len() != 4 && ip.len() != 16 {
+            return Err(Error::protocol("connect ip must be 4 or 16 bytes"));
+        }
+        put_option(&mut tlvs, IP_OPTION, ip)?;
     }
     if let Some(weight) = opts.weight {
-        tlvs.push(0x02);
-        tlvs.push(1);
-        tlvs.push(weight);
+        // §4.2 and §9: weight is an advisory scheduling weight, 1..=255.
+        if weight == 0 {
+            return Err(Error::protocol("connect weight must be 1..=255"));
+        }
+        put_option(&mut tlvs, WEIGHT_OPTION, &[weight])?;
     }
     if let Some(tag) = &opts.tag {
+        // §12 bounds a tag at 64 bytes, and the value is a string, whose own
+        // length byte has to hold one more than that.
+        if tag.len() > MAX_TAG {
+            return Err(Error::protocol("connect tag over 64 bytes"));
+        }
         let mut t = Vec::new();
         frame::put_string(&mut t, tag)?;
-        tlvs.push(0x04);
-        tlvs.push(t.len() as u8);
-        tlvs.extend_from_slice(&t);
+        put_option(&mut tlvs, TAG_OPTION, &t)?;
     }
 
     frame::put_varint(&mut p, tlvs.len() as u32);
     p.extend_from_slice(&tlvs);
     Ok(p)
+}
+
+const IP_OPTION: u8 = 0x01;
+const WEIGHT_OPTION: u8 = 0x02;
+const TAG_OPTION: u8 = 0x04;
+
+/// §12: max `tag` length, in bytes.
+const MAX_TAG: usize = 64;
+
+/// One option: `type:u8 | len:u8 | value`. The length is checked at the encode
+/// boundary, so no option can go out with a length byte that disagrees with the
+/// bytes behind it.
+fn put_option(tlvs: &mut Vec<u8>, kind: u8, value: &[u8]) -> Result<()> {
+    let len = match u8::try_from(value.len()) {
+        Ok(len) => len,
+        Err(_) => return Err(Error::protocol("connect option over 255 bytes")),
+    };
+    tlvs.push(kind);
+    tlvs.push(len);
+    tlvs.extend_from_slice(value);
+    Ok(())
 }
 
 pub fn resolve_payload(id: u32, host: &str) -> Result<Vec<u8>> {

@@ -766,3 +766,148 @@ fn events_a_host_never_takes_do_not_grow_without_bound() {
         "the newest resolution is the one kept"
     );
 }
+
+/// The options of a CONNECT payload, parsed the way a relay would: it has to
+/// walk exactly the bytes the header accounts for.
+fn connect_options(payload: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut o = 3; // proto, port
+    let host_len = payload[o] as usize;
+    o += 1 + host_len;
+    let (len, used) = frame::get_varint(&payload[o..]).unwrap();
+    o += used;
+    let end = o + len as usize;
+    let mut out = Vec::new();
+    while o < end {
+        let kind = payload[o];
+        let n = payload[o + 1] as usize;
+        out.push((kind, payload[o + 2..o + 2 + n].to_vec()));
+        o += 2 + n;
+    }
+    assert_eq!(o, end, "the option lengths must account for every byte");
+    out
+}
+
+#[test]
+fn connect_options_round_trip_with_their_lengths() {
+    let mut c = ready(4096, 65536);
+    let opts = ConnectOpts {
+        ip: Some(vec![127, 0, 0, 1]),
+        weight: Some(255),
+        tag: Some("audit".to_string()),
+    };
+    c.open("example.com", 443, opts).unwrap();
+
+    let f = frames(&c.take_output());
+    assert_eq!(f[0].0, frame::CONNECT);
+    assert_eq!(
+        connect_options(&f[0].3),
+        vec![
+            (0x01, vec![127, 0, 0, 1]),
+            (0x02, vec![255]),
+            (0x04, vec![5, b'a', b'u', b'd', b'i', b't']),
+        ]
+    );
+}
+
+#[test]
+fn connect_tag_over_64_bytes_is_refused_not_wrapped() {
+    // §12 bounds a tag at 64 bytes. 255 was the length that wrapped its option
+    // header to 0 and left the tag's bytes behind as further options.
+    let mut c = ready(4096, 65536);
+    assert!(
+        c.open(
+            "example.com",
+            443,
+            ConnectOpts {
+                tag: Some("t".repeat(64)),
+                ..Default::default()
+            }
+        )
+        .is_ok(),
+        "64 bytes is the limit, so it is allowed"
+    );
+
+    for len in [65usize, 255] {
+        let err = c
+            .open(
+                "example.com",
+                443,
+                ConnectOpts {
+                    tag: Some("t".repeat(len)),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, code::PROTOCOL_VIOLATION, "{len}-byte tag");
+    }
+}
+
+#[test]
+fn connect_ip_of_the_wrong_width_is_refused_not_wrapped() {
+    // §4.2: an address literal is 4 or 16 bytes. 256 wrapped to a zero-length
+    // option whose header then disagreed with the 256 bytes behind it.
+    let mut c = ready(4096, 65536);
+    for width in [4usize, 16] {
+        assert!(
+            c.open(
+                "example.com",
+                443,
+                ConnectOpts {
+                    ip: Some(vec![0x7f; width]),
+                    ..Default::default()
+                }
+            )
+            .is_ok(),
+            "{width} bytes is an address"
+        );
+    }
+    for width in [0usize, 5, 15, 256] {
+        let err = c
+            .open(
+                "example.com",
+                443,
+                ConnectOpts {
+                    ip: Some(vec![0; width]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, code::PROTOCOL_VIOLATION, "{width}-byte ip");
+    }
+}
+
+#[test]
+fn connect_weight_of_zero_is_refused() {
+    let mut c = ready(4096, 65536);
+    let err = c
+        .open(
+            "example.com",
+            443,
+            ConnectOpts {
+                weight: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION);
+}
+
+#[test]
+fn a_refused_connect_spends_no_stream_id_and_sends_nothing() {
+    let mut c = ready(4096, 65536);
+    let err = c
+        .open(
+            "example.com",
+            443,
+            ConnectOpts {
+                tag: Some("t".repeat(65)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION);
+    assert!(c.take_output().is_empty(), "no frame left for the relay");
+
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    assert_eq!(id, 1, "the refused attempt must not consume an id");
+}

@@ -237,8 +237,10 @@ impl Client {
         }
 
         let id = self.next_stream;
-        self.next_stream += 1;
+        // Built before the id is handed out: an option the encoder refuses must
+        // not leave a stream id spent on a stream that was never opened.
         let payload = messages::connect_payload(host, port, &opts)?;
+        self.next_stream += 1;
         frame::put_frame(&mut self.out, frame::CONNECT, 0, id, &payload);
 
         self.streams.insert(
