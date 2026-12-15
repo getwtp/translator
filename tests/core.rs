@@ -448,3 +448,219 @@ fn write_after_fin_is_refused() {
 fn equivalent_errors_compare_equal() {
     assert_eq!(Error::protocol("x"), Error::protocol("x"));
 }
+
+/// One frame, ready to feed to `on_bytes`.
+fn one(kind: u8, flags: u8, id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, kind, flags, id, payload);
+    msg
+}
+
+fn reset_frame(id: u32, code: u16) -> Vec<u8> {
+    let mut payload = Vec::new();
+    frame::put_u16(&mut payload, code);
+    payload.push(0);
+    one(frame::RESET, 0, id, &payload)
+}
+
+fn session_grants(bytes: &[u8]) -> Vec<u32> {
+    frames(bytes)
+        .into_iter()
+        .filter(|f| f.0 == frame::WINDOW && f.2 == 0)
+        .map(|f| u32::from_le_bytes([f.3[0], f.3[1], f.3[2], f.3[3]]))
+        .collect()
+}
+
+#[test]
+fn closed_streams_release_their_slot() {
+    // translator#1, the reproduction from the issue: with max_streams = 2, two
+    // streams that closed cleanly used to make the next open() fail with
+    // STREAM_LIMIT, because the table counted every stream ever opened.
+    let mut c = Client::new(Config {
+        max_streams: 2,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello_with(2, 4096, 65_536, 65_536))
+        .unwrap();
+    c.take_output();
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(
+            c.open("example.com", 443, ConnectOpts::default())
+                .expect("open while a slot is free"),
+        );
+    }
+    assert_eq!(
+        c.open("example.com", 443, ConnectOpts::default())
+            .unwrap_err()
+            .code,
+        code::STREAM_LIMIT,
+        "two live streams fill two slots"
+    );
+
+    let mut buf = [0u8; 8];
+    for id in ids {
+        c.fin(id).unwrap();
+        c.on_bytes(&one(frame::FIN, 0, id, &[])).unwrap();
+        assert_eq!(c.read(id, &mut buf).unwrap(), 0, "eof on {id}");
+    }
+    assert!(
+        session_grants(&c.take_output()).is_empty(),
+        "closing a drained stream releases nothing: there was nothing unread"
+    );
+
+    for _ in 0..2 {
+        let id = c
+            .open("example.com", 443, ConnectOpts::default())
+            .expect("a closed stream must not hold its slot");
+        c.fin(id).unwrap();
+        c.on_bytes(&one(frame::FIN, 0, id, &[])).unwrap();
+        assert_eq!(c.read(id, &mut buf).unwrap(), 0);
+    }
+}
+
+#[test]
+fn reset_streams_release_their_slot() {
+    // The other half of translator#1: a stream the peer reset is closed and
+    // silent (§6), so it must not hold a slot either.
+    let mut c = Client::new(Config {
+        max_streams: 2,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello_with(2, 4096, 65_536, 65_536))
+        .unwrap();
+    c.take_output();
+
+    let one_ = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    let two = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.on_bytes(&reset_frame(one_, code::DEST_REFUSED)).unwrap();
+    c.on_bytes(&reset_frame(two, code::DEST_REFUSED)).unwrap();
+    c.take_output();
+
+    let mut buf = [0u8; 8];
+    assert_eq!(
+        c.read(one_, &mut buf).unwrap_err().code,
+        code::DEST_REFUSED,
+        "the reset code still reaches the application"
+    );
+    assert!(
+        c.open("example.com", 443, ConnectOpts::default()).is_ok(),
+        "reset streams must not hold their slots"
+    );
+    assert!(
+        c.open("example.com", 443, ConnectOpts::default()).is_ok(),
+        "both slots are free again"
+    );
+}
+
+#[test]
+fn reset_refunds_credit_for_the_bytes_it_discards() {
+    // translator#3, the reproduction from the issue: a 64-byte session window,
+    // one reset leaving 40 unread bytes, and the connection kept only 24 for
+    // everything that followed.
+    let mut c = Client::new(Config {
+        init_stream_window: 64,
+        init_session_window: 64,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello(64, 64, 65_536)).unwrap();
+    let a = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    c.on_bytes(&one(frame::DATA, 0, a, &[0u8; 40])).unwrap();
+    assert!(
+        session_grants(&c.take_output()).is_empty(),
+        "nothing is released while the bytes are unread"
+    );
+
+    c.on_bytes(&reset_frame(a, code::DEST_REFUSED)).unwrap();
+    assert_eq!(
+        session_grants(&c.take_output()),
+        vec![40],
+        "discarding 40 bytes must hand the window back once"
+    );
+
+    // The reset bytes are gone, so a later read gets the code, not a second refund.
+    let mut buf = [0u8; 64];
+    assert_eq!(c.read(a, &mut buf).unwrap_err().code, code::DEST_REFUSED);
+    assert!(
+        session_grants(&c.take_output()).is_empty(),
+        "credit must not be refunded twice"
+    );
+
+    let b = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.on_bytes(&one(frame::DATA, 0, b, &[0u8; 40]))
+        .unwrap_or_else(|e| panic!("the next stream must fit: {e}"));
+    assert_eq!(c.read(b, &mut buf).unwrap(), 40);
+}
+
+#[test]
+fn a_reset_leaves_the_whole_window_for_the_next_stream() {
+    // translator#3 again, at the level the issue states: reset N streams with
+    // unread data, then move a full session window on a fresh stream with no
+    // FLOW_CONTROL_ERROR.
+    let mut c = Client::new(Config {
+        init_stream_window: 64,
+        init_session_window: 64,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello(64, 64, 65_536)).unwrap();
+    c.take_output();
+
+    for code in [code::DEST_REFUSED, code::THROTTLED, code::QUOTA_EXCEEDED] {
+        let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+        c.on_bytes(&one(frame::DATA, 0, id, &[0u8; 40])).unwrap();
+        c.on_bytes(&reset_frame(id, code)).unwrap();
+        c.take_output();
+    }
+
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.on_bytes(&one(frame::DATA, 0, id, &[0u8; 64]))
+        .unwrap_or_else(|e| panic!("a full window must still be transferable: {e}"));
+    let mut buf = [0u8; 64];
+    assert_eq!(c.read(id, &mut buf).unwrap(), 64, "and it all arrives");
+}
+
+#[test]
+fn goaway_refunds_credit_for_the_streams_it_resets() {
+    // §4.7 makes streams above last_stream implicitly reset, which discards
+    // whatever they had buffered: the same refund as an explicit RESET.
+    let mut c = Client::new(Config {
+        init_stream_window: 64,
+        init_session_window: 64,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello(64, 64, 65_536)).unwrap();
+    let first = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    let second = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    let third = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    for id in [first, second, third] {
+        c.on_bytes(&one(frame::DATA, 0, id, &[0u8; 16])).unwrap();
+    }
+    c.take_output();
+
+    let mut payload = Vec::new();
+    frame::put_varint(&mut payload, first);
+    frame::put_u16(&mut payload, code::THROTTLED);
+    payload.push(0);
+    c.on_bytes(&one(frame::GOAWAY, 0, 0, &payload)).unwrap();
+
+    assert_eq!(
+        session_grants(&c.take_output()).iter().sum::<u32>(),
+        32,
+        "the two implicit resets release their 32 unread bytes"
+    );
+
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        c.read(first, &mut buf).unwrap(),
+        16,
+        "first is still served"
+    );
+    assert_eq!(
+        c.read(second, &mut buf).unwrap_err().code,
+        code::THROTTLED,
+        "the ones above last_stream report the reset"
+    );
+}
