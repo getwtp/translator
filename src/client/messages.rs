@@ -23,6 +23,7 @@ pub fn hello_payload(cfg: &Config) -> Vec<u8> {
 #[derive(Debug, Clone, Copy)]
 pub struct PeerHello {
     pub version: u16,
+    pub max_streams: u32,
     pub init_stream_window: u32,
     pub session_window: u32,
     pub max_frame: u32,
@@ -40,7 +41,7 @@ pub fn parse_hello(payload: &[u8]) -> Result<PeerHello> {
     let token_len = frame::get_u16(payload, &mut o)? as usize;
     o += token_len;
 
-    let _max_streams = frame::get_u32(payload, &mut o)?;
+    let max_streams = frame::get_u32(payload, &mut o)?;
     let init_stream_window = frame::get_u32(payload, &mut o)?;
     let session_window = frame::get_u32(payload, &mut o)?;
     let max_frame = frame::get_u32(payload, &mut o)?;
@@ -48,6 +49,7 @@ pub fn parse_hello(payload: &[u8]) -> Result<PeerHello> {
 
     Ok(PeerHello {
         version,
+        max_streams,
         init_stream_window,
         session_window,
         max_frame,

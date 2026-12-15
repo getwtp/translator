@@ -9,11 +9,20 @@ fn client() -> Client {
 }
 
 fn server_hello(init_stream_window: u32, session_window: u32, max_frame: u32) -> Vec<u8> {
+    server_hello_with(256, init_stream_window, session_window, max_frame)
+}
+
+fn server_hello_with(
+    max_streams: u32,
+    init_stream_window: u32,
+    session_window: u32,
+    max_frame: u32,
+) -> Vec<u8> {
     let mut payload = Vec::new();
     frame::put_u16(&mut payload, 1);
     payload.push(0);
     frame::put_u16(&mut payload, 0);
-    frame::put_u32(&mut payload, 256);
+    frame::put_u32(&mut payload, max_streams);
     frame::put_u32(&mut payload, init_stream_window);
     frame::put_u32(&mut payload, session_window);
     frame::put_u32(&mut payload, max_frame);
@@ -228,6 +237,25 @@ fn connection_credit_is_topped_up_too() {
         session_credit >= 20_000,
         "session window never refilled, got {session_credit}"
     );
+}
+
+#[test]
+fn stream_limit_comes_from_the_peer_hello() {
+    // The peer's HELLO is the authority on how many streams it will accept; our
+    // own configured maximum is not. Opening past the peer's number fails here
+    // rather than as a stream reset from the far side.
+    let mut c = Client::new(Config {
+        max_streams: 64,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello_with(2, 65_536, 65_536, 65_536))
+        .unwrap();
+    assert!(c.open("example.com", 443, ConnectOpts::default()).is_ok());
+    assert!(c.open("example.com", 443, ConnectOpts::default()).is_ok());
+    let err = c
+        .open("example.com", 443, ConnectOpts::default())
+        .unwrap_err();
+    assert_eq!(err.code, code::STREAM_LIMIT);
 }
 
 #[test]

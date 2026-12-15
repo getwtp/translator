@@ -116,7 +116,7 @@ impl Client {
         self.peer_init_stream_window = peer.init_stream_window;
         self.session_send_window = peer.session_window as i64;
         self.peer_max_frame = peer.max_frame;
-        self.peer_max_streams = self.cfg.max_streams;
+        self.peer_max_streams = peer.max_streams.min(self.cfg.max_streams);
         self.hello_recv = true;
         Ok(())
     }
