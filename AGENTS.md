@@ -1,0 +1,50 @@
+# AGENTS.md
+
+Instructions for anyone working in this repository.
+
+## What this is
+
+`wtp` is the Wayfarer Transport Protocol's core: frames, coalescing, flow
+control, streams and the `waf_*` C ABI. It is the only Rust implementation of
+the wire, and it is compiled to WASM for hosts that have a socket and nothing
+else.
+
+The spec and the golden vectors live in the contract repository,
+[getwtp/wayfarer](https://github.com/getwtp/wayfarer). This crate vendors
+`spec/vectors.json` as `tests/vectors.json` and reads it with `include_str!`:
+a published crate cannot reach outside its own directory.
+
+## The rule that keeps the vendored copy honest
+
+The vectors come before code, always: a frame or a field arrives in
+`spec/vectors.json` first, an implementation second. The vendored copy is
+therefore a snapshot, and the contract repository runs a parity check against it
+on every push.
+
+- **Never edit `tests/vectors.json` by hand.** Copy it from `spec/vectors.json` in
+  the contract repository, in a commit that names the contract change.
+- `the_vendored_vectors_are_the_contract` fails when both copies exist and
+  disagree. Do not weaken it; if it is failing, one of the two files is stale.
+
+## Commands
+
+```sh
+cargo test                     # core, fuzz, vectors
+cargo clippy --all-targets     # must be clean; clippy::all is denied
+cargo fmt --check
+cargo build --release --target wasm32-unknown-unknown
+```
+
+## Rules
+
+1. **The core never touches sockets or time.** The host owns I/O; a new
+   dependency that wants a socket is a design change, not a convenience.
+2. **No `unwrap()` in library code.** Tests may.
+3. **Errors carry a WTP code** from `wtp::code` when they would go on the wire,
+   and `0` when they are local.
+4. **The ABI is a contract.** `waf_*` is consumed by hosts in other languages;
+   adding a function is fine, changing or removing one is breaking.
+5. **Every behaviour gets a test** in the same commit, named for the behaviour.
+6. **Commits**: imperative subject under ~70 characters, body explains why,
+   always pushed. Tags `v*` publish `wtp.wasm` as a release asset, which is what
+   consumers pin.

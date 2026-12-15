@@ -1,0 +1,113 @@
+{
+  "note": "Golden vectors shared by the TypeScript relay and the Rust core. Both suites must pass every entry. If one side changes, this file changes first.",
+  "varints": [
+    {
+      "value": 0,
+      "hex": "00"
+    },
+    {
+      "value": 1,
+      "hex": "01"
+    },
+    {
+      "value": 127,
+      "hex": "7f"
+    },
+    {
+      "value": 128,
+      "hex": "8001"
+    },
+    {
+      "value": 16384,
+      "hex": "808001"
+    },
+    {
+      "value": 2097152,
+      "hex": "80808001"
+    },
+    {
+      "value": 4294967295,
+      "hex": "ffffffff0f"
+    }
+  ],
+  "invalidVarints": [
+    {
+      "hex": "8000",
+      "why": "non-minimal"
+    },
+    {
+      "hex": "808000",
+      "why": "non-minimal"
+    },
+    {
+      "hex": "ffffffffff7f",
+      "why": "too long"
+    },
+    {
+      "hex": "80",
+      "why": "truncated"
+    }
+  ],
+  "frames": [
+    {
+      "name": "data with fin",
+      "hex": "030101026869",
+      "type": 3,
+      "flags": 1,
+      "stream": 1,
+      "payloadHex": "6869"
+    },
+    {
+      "name": "window 65536 on stream 7",
+      "hex": "0400070400000100",
+      "type": 4,
+      "flags": 0,
+      "stream": 7,
+      "payloadHex": "00000100"
+    },
+    {
+      "name": "fin on stream 1",
+      "hex": "05000100",
+      "type": 5,
+      "flags": 0,
+      "stream": 1,
+      "payloadHex": ""
+    },
+    {
+      "name": "ping with 8-byte token",
+      "hex": "080000080001020304050607",
+      "type": 8,
+      "flags": 0,
+      "stream": 0,
+      "payloadHex": "0001020304050607"
+    },
+    {
+      "name": "reset with code 0x0104",
+      "hex": "06000103040100",
+      "type": 6,
+      "flags": 0,
+      "stream": 1,
+      "payloadHex": "040100"
+    }
+  ],
+  "coalesced": {
+    "hex": "030001016103000202626205000100",
+    "note": "three frames in one carrier message: data 'a' on 1, data 'bb' on 2, fin on 1",
+    "count": 3
+  },
+  "hello": {
+    "version": 1,
+    "maxStreams": 256,
+    "initStreamWindow": 262144,
+    "initSessionWindow": 8388608,
+    "maxFrame": 65536,
+    "maxDatagram": 0
+  },
+  "connect": {
+    "host": "example.com",
+    "port": 443,
+    "proto": 1,
+    "ipHex": "59b8d822",
+    "ip": "93.184.216.34"
+  }
+}

@@ -3,10 +3,28 @@ use std::fs;
 use serde_json::Value;
 use wtp::frame;
 
+// The vectors are vendored into this crate so it can leave the repository they
+// were written in. The copy here is what the tests read; the contract's copy is
+// the source, and `the_vendored_vectors_are_the_contract` keeps them identical
+// wherever both exist.
 fn load() -> Value {
-    let raw = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../spec/vectors.json"))
-        .expect("read spec/vectors.json");
-    serde_json::from_str(&raw).expect("parse vectors")
+    serde_json::from_str(include_str!("vectors.json")).expect("parse vectors")
+}
+
+#[test]
+fn the_vendored_vectors_are_the_contract() {
+    let contract = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../spec/vectors.json");
+    // Absent once this crate is its own repository: there is nothing to compare
+    // against there, and the contract repository runs the parity check instead.
+    if !contract.exists() {
+        return;
+    }
+    let source = fs::read_to_string(&contract).expect("read spec/vectors.json");
+    assert_eq!(
+        source,
+        include_str!("vectors.json"),
+        "translator/tests/vectors.json is stale"
+    );
 }
 
 fn hex(s: &str) -> Vec<u8> {
