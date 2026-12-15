@@ -6,7 +6,9 @@ pub struct Stream {
     send_window: i64,
     pending: Vec<u8>,
     rx: Vec<u8>,
-    recv_granted: u32,
+    /// Credit the peer still has with us. Decreases on receipt, increases on grant.
+    recv_window: u32,
+    /// Bytes the application has consumed since the last grant.
     recv_consumed: u32,
     pub fin_sent: bool,
     pub fin_recv: bool,
@@ -19,7 +21,7 @@ impl Stream {
             send_window: peer_init_window as i64,
             pending: Vec::new(),
             rx: Vec::new(),
-            recv_granted: our_recv_window,
+            recv_window: our_recv_window,
             recv_consumed: 0,
             fin_sent: false,
             fin_recv: false,
@@ -67,9 +69,10 @@ impl Stream {
         if self.fin_recv {
             return Err(Error::protocol("data after fin"));
         }
-        if self.rx.len() as u32 + payload.len() as u32 > self.recv_granted {
+        if payload.len() as u32 > self.recv_window {
             return Err(Error::new(code::FLOW_CONTROL_ERROR, "peer exceeded window"));
         }
+        self.recv_window -= payload.len() as u32;
         self.rx.extend_from_slice(payload);
         if fin {
             self.fin_recv = true;
@@ -96,13 +99,19 @@ impl Stream {
         Ok(n)
     }
 
-    /// The receiver's side of flow control: once half the granted window has been
-    /// consumed, hand the peer an increment equal to what was consumed.
+    /// The receiver's side of flow control: once half of the *remaining* window
+    /// has been consumed, hand the peer an increment equal to what was consumed.
+    ///
+    /// The threshold is half the remaining window, not half of everything ever
+    /// granted. A cumulative threshold grows every time credit is handed out and
+    /// quickly becomes unreachable, which deadlocks both sides: the sender waits
+    /// for credit and the receiver waits for data.
     pub fn window_delta(&mut self) -> Option<u32> {
-        if self.recv_consumed >= self.recv_granted / 2 {
+        let half = (self.recv_window / 2).max(1);
+        if self.recv_consumed >= half {
             let delta = self.recv_consumed;
             self.recv_consumed = 0;
-            self.recv_granted += delta;
+            self.recv_window += delta;
             Some(delta)
         } else {
             None

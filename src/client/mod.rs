@@ -141,6 +141,21 @@ impl Client {
         std::mem::take(&mut self.out)
     }
 
+    /// Copies queued frames into `dst`, keeping whatever does not fit. This is
+    /// how a C host reads output without the core handing out pointers into its
+    /// own buffer.
+    pub fn drain_output(&mut self, dst: &mut [u8]) -> usize {
+        let n = dst.len().min(self.out.len());
+        dst[..n].copy_from_slice(&self.out[..n]);
+        self.out.drain(..n);
+        n
+    }
+
+    /// Frames waiting to be sent. Lets a host size its buffer.
+    pub fn pending_output_len(&self) -> usize {
+        self.out.len()
+    }
+
     pub fn poll(&mut self) -> Output {
         Output {
             to_send: self.take_output(),

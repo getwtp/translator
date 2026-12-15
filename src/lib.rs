@@ -35,6 +35,7 @@ pub mod code {
     pub const DNS_FAILURE: u16 = 0x0205;
 }
 
+pub mod abi;
 pub mod frame;
 
 mod client;

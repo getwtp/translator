@@ -139,34 +139,61 @@ fn large_writes_split_at_max_frame() {
 }
 
 #[test]
-fn read_grants_window_at_half_consumed() {
-    // Client grants 8 bytes and must top the window up once half is consumed.
+fn read_grants_window_at_half_of_what_is_left() {
+    // Client grants 8 bytes. The threshold is half of the remaining window, so
+    // every consumed half comes back and the pipe never runs dry.
     let mut c = ready(4096, 65536);
     let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
     c.take_output();
 
-    let mut msg = Vec::new();
-    frame::put_frame(&mut msg, frame::DATA, 0, id, b"abcd");
-    c.on_bytes(&msg).unwrap();
-    assert_eq!(c.poll().readable, vec![id]);
-
     let mut buf = [0u8; 16];
-    assert_eq!(c.read(id, &mut buf).unwrap(), 4);
+    for round in 0..4 {
+        let mut msg = Vec::new();
+        frame::put_frame(&mut msg, frame::DATA, 0, id, b"abcd");
+        c.on_bytes(&msg).unwrap();
+        assert_eq!(c.poll().readable, vec![id]);
+        assert_eq!(c.read(id, &mut buf).unwrap(), 4);
 
-    let f = frames(&c.take_output());
-    assert_eq!(f.len(), 1, "half of the 8-byte window is consumed");
-    assert_eq!(f[0].0, frame::WINDOW);
-    assert_eq!(
-        u32::from_le_bytes([f[0].3[0], f[0].3[1], f[0].3[2], f[0].3[3]]),
-        4
+        let f = frames(&c.take_output());
+        assert_eq!(f.len(), 1, "round {round}: four of eight consumed");
+        assert_eq!(f[0].0, frame::WINDOW);
+        assert_eq!(
+            u32::from_le_bytes([f[0].3[0], f[0].3[1], f[0].3[2], f[0].3[3]]),
+            4
+        );
+    }
+}
+
+#[test]
+fn window_credits_are_not_lost_over_a_long_transfer() {
+    // Regression: a cumulative half-window threshold outgrows what the peer can
+    // hold, credit stops arriving, and both sides wait forever.
+    let mut c = Client::new(Config {
+        init_stream_window: 1024,
+        init_session_window: 1 << 20,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello(1 << 20, 1 << 20, 65536)).unwrap();
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let mut granted = 0u32;
+    let mut buf = [0u8; 4096];
+    for _ in 0..200 {
+        let mut msg = Vec::new();
+        frame::put_frame(&mut msg, frame::DATA, 0, id, &[0u8; 512]);
+        c.on_bytes(&msg).unwrap();
+        assert_eq!(c.read(id, &mut buf).unwrap(), 512);
+        for (kind, _, _, payload) in frames(&c.take_output()) {
+            if kind == frame::WINDOW {
+                granted += u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            }
+        }
+    }
+    assert!(
+        granted >= 100_000,
+        "credit must keep flowing, got {granted}"
     );
-
-    // Window is now 12, half is 6, so another 4 bytes does not trigger an update.
-    let mut msg = Vec::new();
-    frame::put_frame(&mut msg, frame::DATA, 0, id, b"efgh");
-    c.on_bytes(&msg).unwrap();
-    assert_eq!(c.read(id, &mut buf).unwrap(), 4);
-    assert!(c.take_output().is_empty(), "below half of the new window");
 }
 
 #[test]
