@@ -39,10 +39,7 @@ impl Client {
         };
 
         let mut offset = 0usize;
-        loop {
-            let Some(next) = self.parse_one(offset, limit)? else {
-                break;
-            };
+        while let Some(next) = self.parse_one(offset, limit)? {
             self.handle(next.kind, next.flags, next.stream, &next.payload)?;
             offset += next.used;
         }
