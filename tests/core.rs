@@ -34,7 +34,9 @@ fn frames(bytes: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
     let mut out = Vec::new();
     let mut offset = 0;
     while offset < buf.len() {
-        let (f, used) = frame::parse_frame(&buf[offset..], 1 << 20).unwrap().expect("frame");
+        let (f, used) = frame::parse_frame(&buf[offset..], 1 << 20)
+            .unwrap()
+            .expect("frame");
         out.push((f.kind, f.flags, f.stream, f.payload.to_vec()));
         offset += used;
     }
@@ -43,7 +45,8 @@ fn frames(bytes: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
 
 fn ready(init_stream_window: u32, session_window: u32) -> Client {
     let mut c = client();
-    c.on_bytes(&server_hello(init_stream_window, session_window, 65536)).unwrap();
+    c.on_bytes(&server_hello(init_stream_window, session_window, 65536))
+        .unwrap();
     c.take_output();
     c
 }
@@ -82,7 +85,9 @@ fn open_after_handshake_emits_connect() {
 #[test]
 fn open_before_hello_is_refused() {
     let mut c = client();
-    let err = c.open("example.com", 443, ConnectOpts::default()).unwrap_err();
+    let err = c
+        .open("example.com", 443, ConnectOpts::default())
+        .unwrap_err();
     assert_eq!(err.code, code::PROTOCOL_VIOLATION);
 }
 
@@ -92,7 +97,11 @@ fn write_is_bounded_by_peer_credit_and_resumes_on_window() {
     let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
     c.take_output();
 
-    assert_eq!(c.write(id, &[7u8; 100]).unwrap(), 10, "accepts only the granted window");
+    assert_eq!(
+        c.write(id, &[7u8; 100]).unwrap(),
+        10,
+        "accepts only the granted window"
+    );
     let f = frames(&c.take_output());
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].0, frame::DATA);
@@ -147,7 +156,10 @@ fn read_grants_window_at_half_consumed() {
     let f = frames(&c.take_output());
     assert_eq!(f.len(), 1, "half of the 8-byte window is consumed");
     assert_eq!(f[0].0, frame::WINDOW);
-    assert_eq!(u32::from_le_bytes([f[0].3[0], f[0].3[1], f[0].3[2], f[0].3[3]]), 4);
+    assert_eq!(
+        u32::from_le_bytes([f[0].3[0], f[0].3[1], f[0].3[2], f[0].3[3]]),
+        4
+    );
 
     // Window is now 12, half is 6, so another 4 bytes does not trigger an update.
     let mut msg = Vec::new();
@@ -208,7 +220,10 @@ fn resolve_round_trip() {
     let id = c.resolve("example.com").unwrap();
     let f = frames(&c.take_output());
     assert_eq!(f[0].0, frame::RESOLVE);
-    assert_eq!(u32::from_le_bytes([f[0].3[0], f[0].3[1], f[0].3[2], f[0].3[3]]), id);
+    assert_eq!(
+        u32::from_le_bytes([f[0].3[0], f[0].3[1], f[0].3[2], f[0].3[3]]),
+        id
+    );
 
     let mut payload = Vec::new();
     frame::put_u32(&mut payload, id);

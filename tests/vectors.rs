@@ -52,11 +52,28 @@ fn frames_match_the_shared_vectors() {
     let v = load();
     for entry in v["frames"].as_array().unwrap() {
         let bytes = hex(entry["hex"].as_str().unwrap());
-        let (f, used) = frame::parse_frame(&bytes, 65536).unwrap().expect("complete frame");
+        let (f, used) = frame::parse_frame(&bytes, 65536)
+            .unwrap()
+            .expect("complete frame");
         assert_eq!(used, bytes.len(), "{} length", entry["name"]);
-        assert_eq!(f.kind as u64, entry["type"].as_u64().unwrap(), "{} type", entry["name"]);
-        assert_eq!(f.flags as u64, entry["flags"].as_u64().unwrap(), "{} flags", entry["name"]);
-        assert_eq!(f.stream as u64, entry["stream"].as_u64().unwrap(), "{} stream", entry["name"]);
+        assert_eq!(
+            f.kind as u64,
+            entry["type"].as_u64().unwrap(),
+            "{} type",
+            entry["name"]
+        );
+        assert_eq!(
+            f.flags as u64,
+            entry["flags"].as_u64().unwrap(),
+            "{} flags",
+            entry["name"]
+        );
+        assert_eq!(
+            f.stream as u64,
+            entry["stream"].as_u64().unwrap(),
+            "{} stream",
+            entry["name"]
+        );
         assert_eq!(
             f.payload,
             &hex(entry["payloadHex"].as_str().unwrap())[..],
@@ -75,7 +92,9 @@ fn coalesced_frames_decode_in_order() {
     let mut count = 0;
     let mut offset = 0;
     while offset < bytes.len() {
-        let (f, used) = frame::parse_frame(&bytes[offset..], 65536).unwrap().expect("frame");
+        let (f, used) = frame::parse_frame(&bytes[offset..], 65536)
+            .unwrap()
+            .expect("frame");
         if count == 0 {
             assert_eq!(f.kind, frame::DATA);
             assert_eq!(f.payload, b"a");

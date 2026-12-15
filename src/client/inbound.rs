@@ -1,0 +1,181 @@
+use crate::frame;
+use crate::{code, Error, Result, VERSION};
+
+use super::messages::{parse_hello, parse_resolved, PeerHello};
+use super::{Client, StreamId};
+
+/// A decoded frame, owned so the caller can mutate the client while handling it.
+struct Inbound {
+    kind: u8,
+    flags: u8,
+    stream: StreamId,
+    payload: Vec<u8>,
+    used: usize,
+}
+
+impl Client {
+    /// Feeds bytes from the carrier. Partial frames are buffered; complete ones
+    /// are handled in order.
+    pub fn on_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.inbuf.extend_from_slice(bytes);
+
+        if !self.preface_done {
+            if self.inbuf.len() < frame::PREFACE.len() {
+                return Ok(());
+            }
+            if &self.inbuf[..frame::PREFACE.len()] != frame::PREFACE {
+                return Err(Error::protocol("bad preface"));
+            }
+            self.inbuf.drain(..frame::PREFACE.len());
+            self.preface_done = true;
+        }
+
+        // Frame limits are negotiated in HELLO, so the peer's HELLO itself must
+        // be allowed to exceed them.
+        let limit = if self.hello_recv {
+            self.cfg.max_frame as usize
+        } else {
+            1 << 16
+        };
+
+        let mut offset = 0usize;
+        loop {
+            let Some(next) = self.parse_one(offset, limit)? else {
+                break;
+            };
+            self.handle(next.kind, next.flags, next.stream, &next.payload)?;
+            offset += next.used;
+        }
+        if offset > 0 {
+            self.inbuf.drain(..offset);
+        }
+        Ok(())
+    }
+
+    fn parse_one(&self, offset: usize, limit: usize) -> Result<Option<Inbound>> {
+        let Some((f, used)) = frame::parse_frame(&self.inbuf[offset..], limit)? else {
+            return Ok(None);
+        };
+        Ok(Some(Inbound {
+            kind: f.kind,
+            flags: f.flags,
+            stream: f.stream,
+            payload: f.payload.to_vec(),
+            used,
+        }))
+    }
+
+    fn handle(&mut self, kind: u8, flags: u8, stream: StreamId, payload: &[u8]) -> Result<()> {
+        match kind {
+            frame::HELLO => self.on_hello(payload),
+            frame::DATA => self.on_data(stream, flags, payload),
+            frame::FIN => self.on_fin(stream),
+            frame::WINDOW => self.on_window(stream, payload),
+            frame::RESET => self.on_reset(stream, payload),
+            frame::PING => {
+                frame::put_frame(&mut self.out, frame::PONG, 0, 0, payload);
+                Ok(())
+            }
+            frame::PONG => Ok(()),
+            frame::GOAWAY => {
+                let (_, mut o) = frame::get_varint(payload)?;
+                let c = frame::get_u16(payload, &mut o)?;
+                self.conn_error = Some(c);
+                Ok(())
+            }
+            frame::ERROR => {
+                let mut o = 0usize;
+                let c = frame::get_u16(payload, &mut o)?;
+                self.conn_error = Some(c);
+                Ok(())
+            }
+            frame::RESOLVED => {
+                let resolved = parse_resolved(payload)?;
+                self.resolved.push(resolved);
+                Ok(())
+            }
+            frame::DATAGRAM => {
+                // Reserved in v1: reject the stream, keep the connection.
+                self.closed.push((stream, code::BLOCKED_BY_POLICY));
+                Ok(())
+            }
+            frame::CONNECT => Err(Error::protocol("the relay may not open streams")),
+            _ => Ok(()), // unknown frame types are ignored by design
+        }
+    }
+
+    fn on_hello(&mut self, payload: &[u8]) -> Result<()> {
+        let peer: PeerHello = parse_hello(payload)?;
+        if peer.version < VERSION {
+            self.conn_error = Some(code::UNSUPPORTED_VERSION);
+            return Err(Error::new(
+                code::UNSUPPORTED_VERSION,
+                "the relay speaks an older version",
+            ));
+        }
+        self.peer_init_stream_window = peer.init_stream_window;
+        self.session_send_window = peer.session_window as i64;
+        self.peer_max_frame = peer.max_frame;
+        self.peer_max_streams = self.cfg.max_streams;
+        self.hello_recv = true;
+        Ok(())
+    }
+
+    fn on_data(&mut self, id: StreamId, flags: u8, payload: &[u8]) -> Result<()> {
+        let Some(s) = self.streams.get_mut(&id) else {
+            return Err(Error::new(code::INVALID_STREAM, "data on unknown stream"));
+        };
+        let fin = flags & frame::FIN_FLAG != 0;
+        s.accept(payload, fin)?;
+        if !payload.is_empty() || fin {
+            self.readable.push(id);
+        }
+        Ok(())
+    }
+
+    fn on_fin(&mut self, id: StreamId) -> Result<()> {
+        let Some(s) = self.streams.get_mut(&id) else {
+            return Err(Error::new(code::INVALID_STREAM, "fin on unknown stream"));
+        };
+        s.fin_recv = true;
+        self.readable.push(id);
+        Ok(())
+    }
+
+    fn on_window(&mut self, id: StreamId, payload: &[u8]) -> Result<()> {
+        let mut o = 0usize;
+        let inc = frame::get_u32(payload, &mut o)? as i64;
+
+        if id == 0 {
+            self.session_send_window += inc;
+            let ids: Vec<StreamId> = self
+                .streams
+                .iter()
+                .filter(|(_, s)| s.has_pending())
+                .map(|(id, _)| *id)
+                .collect();
+            for sid in ids {
+                self.flush(sid);
+            }
+            return Ok(());
+        }
+
+        // A window for a closed stream is ignored, not an error.
+        let Some(s) = self.streams.get_mut(&id) else {
+            return Ok(());
+        };
+        s.grant(inc);
+        self.flush(id);
+        Ok(())
+    }
+
+    fn on_reset(&mut self, id: StreamId, payload: &[u8]) -> Result<()> {
+        let mut o = 0usize;
+        let c = frame::get_u16(payload, &mut o)?;
+        if let Some(s) = self.streams.get_mut(&id) {
+            s.reset = Some(c);
+        }
+        self.closed.push((id, c));
+        Ok(())
+    }
+}
