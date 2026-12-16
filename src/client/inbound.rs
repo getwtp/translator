@@ -202,10 +202,17 @@ impl Client {
         }
 
         // A window for a closed stream is ignored, not an error.
-        let Some(s) = self.streams.get_mut(&id) else {
-            return Ok(());
+        let overflowed = match self.streams.get_mut(&id) {
+            Some(s) => !s.grant(inc),
+            None => return Ok(()),
         };
-        s.grant(inc);
+        if overflowed {
+            // §7: a window past 2^31-1 means the peer lost track of what it
+            // granted, so the stream is reset rather than given a larger
+            // allowance than the protocol has.
+            self.refuse_stream(id, code::FLOW_CONTROL_ERROR);
+            return Ok(());
+        }
         self.flush(id);
         Ok(())
     }

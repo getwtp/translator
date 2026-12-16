@@ -593,6 +593,41 @@ fn fin_on_a_stream_goaway_implicitly_reset_is_refused_too() {
 }
 
 #[test]
+fn a_window_that_would_pass_the_limit_resets_the_stream() {
+    // translator#10, §7: "If the sum of a window and its increments would
+    // exceed 2^31−1, the receiver MUST `RESET` the stream with
+    // `FLOW_CONTROL_ERROR`." A peer that has lost track of what it granted is
+    // the case the rule exists to catch; the window must not just get bigger.
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    // The rule is about the sum, so exactly the limit is still legal.
+    let room = i32::MAX as u32 - 4096;
+    c.on_bytes(&one(frame::WINDOW, 0, id, &room.to_le_bytes()))
+        .unwrap();
+    assert!(c.take_output().is_empty(), "a legal grant is not answered");
+
+    c.on_bytes(&one(frame::WINDOW, 0, id, &1u32.to_le_bytes()))
+        .unwrap();
+
+    let f = frames(&c.take_output());
+    assert_eq!(f.len(), 1, "the overflow is refused on the wire");
+    assert_eq!(f[0].0, frame::RESET);
+    assert_eq!(f[0].2, id);
+    assert_eq!(
+        u16::from_le_bytes([f[0].3[0], f[0].3[1]]),
+        code::FLOW_CONTROL_ERROR
+    );
+    assert_eq!(c.poll().closed, vec![(id, code::FLOW_CONTROL_ERROR)]);
+    assert!(c.connection_error().is_none(), "the connection survives");
+
+    let next = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    assert!(c.write(next, b"still here").is_ok());
+}
+
+#[test]
 fn reset_streams_release_their_slot() {
     // The other half of translator#1: a stream the peer reset is closed and
     // silent (§6), so it must not hold a slot either.

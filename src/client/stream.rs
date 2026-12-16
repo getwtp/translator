@@ -74,9 +74,15 @@ impl Stream {
         self.send_window -= n as i64;
     }
 
-    /// Credit from a `WINDOW` frame, stream-scoped.
-    pub fn grant(&mut self, increment: i64) {
+    /// Credit from a `WINDOW` frame, stream-scoped. Returns `false`, leaving the
+    /// window untouched, when the increment would take it past 2^31-1: §7 makes
+    /// that a stream error rather than a larger allowance.
+    pub fn grant(&mut self, increment: i64) -> bool {
+        if self.send_window.saturating_add(increment) > i32::MAX as i64 {
+            return false;
+        }
         self.send_window += increment;
+        true
     }
 
     pub fn enqueue(&mut self, data: &[u8]) {
