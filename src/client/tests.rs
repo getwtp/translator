@@ -113,6 +113,12 @@ fn peer_fin(id: u32) -> Vec<u8> {
     msg
 }
 
+fn peer_ping() -> Vec<u8> {
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::PING, 0, 0, b"still there");
+    msg
+}
+
 fn peer_reset(id: u32) -> Vec<u8> {
     let mut payload = Vec::new();
     frame::put_u16(&mut payload, code::DEST_REFUSED);
@@ -245,4 +251,86 @@ fn the_recv_ledger_balances_through_every_path() {
     }
 
     assert!(drained, "the walk should reach GOAWAY");
+}
+
+/// A connection whose windows are small enough that a second application of one
+/// framed message is refused rather than absorbed: 64 bytes per stream, 128 for
+/// the session.
+fn narrow_client() -> Client {
+    let mut c = Client::new(Config {
+        max_streams: 3,
+        init_stream_window: 64,
+        init_session_window: 128,
+        max_frame: 64,
+        token: Vec::new(),
+    });
+    c.on_bytes(&hello(3, 64, 128, 64)).unwrap();
+    c.take_output();
+    c
+}
+
+fn held(c: &Client, id: u32) -> usize {
+    c.streams[&id].recv_ledger().2
+}
+
+#[test]
+fn a_refused_carrier_message_does_not_re_apply_the_frames_before_it() {
+    // translator#26: 80 bytes delivered in one carrier message into a 64-byte
+    // stream window. The 40 bytes for `a` are handled, the byte for `b` is
+    // refused as data after fin, and an early return used to leave both frames
+    // in `inbuf` — so the next call charged `a`'s 40 bytes a second time and
+    // refused the connection for a window overrun the peer never committed.
+    let mut c = narrow_client();
+    let a = c.open("a.example", 443, ConnectOpts::default()).unwrap();
+    let b = c.open("b.example", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    c.on_bytes(&peer_fin(b)).unwrap();
+    check(&c, "fin on b");
+
+    let mut msg = peer_data(a, 40, false);
+    msg.extend_from_slice(&peer_data(b, 1, false));
+    let err = c.on_bytes(&msg).unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION, "data after fin on b");
+    check(&c, "refused message");
+    assert_eq!(held(&c, a), 40, "the handled frame is applied once");
+
+    // The refused message is behind us: an unrelated frame is answered, and `a`
+    // is still holding the 40 bytes it was given once, not 80.
+    c.on_bytes(&peer_ping())
+        .expect("the refusal must not be sticky");
+    check(&c, "after a refused message");
+    assert_eq!(
+        held(&c, a),
+        40,
+        "no frame from the refused message ran twice"
+    );
+}
+
+#[test]
+fn a_refused_frame_mid_message_neither_repeats_nor_drops_its_neighbours() {
+    // Same fault with a well-formed frame on both sides of it: the one before
+    // the refusal must be applied exactly once, and the one after it must be
+    // applied exactly once too, on the next call, rather than lost or doubled.
+    let mut c = narrow_client();
+    let a = c.open("a.example", 443, ConnectOpts::default()).unwrap();
+    let b = c.open("b.example", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    c.on_bytes(&peer_fin(b)).unwrap();
+
+    let mut msg = peer_data(a, 8, false);
+    msg.extend_from_slice(&peer_data(b, 1, false));
+    msg.extend_from_slice(&peer_data(a, 4, false));
+    let err = c.on_bytes(&msg).unwrap_err();
+    assert_eq!(err.code, code::PROTOCOL_VIOLATION, "data after fin on b");
+    check(&c, "refused mid-message");
+    assert_eq!(held(&c, a), 8, "the frame before the refusal ran once");
+
+    c.on_bytes(&peer_ping())
+        .expect("the refusal must not be sticky");
+    check(&c, "after the rest of a refused message");
+    assert_eq!(
+        held(&c, a),
+        12,
+        "the frame after the refusal runs once, never twice"
+    );
 }
