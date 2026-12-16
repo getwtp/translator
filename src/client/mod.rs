@@ -160,14 +160,36 @@ impl Client {
         std::mem::take(&mut self.out)
     }
 
-    /// Copies queued frames into `dst`, keeping whatever does not fit. This is
-    /// how a C host reads output without the core handing out pointers into its
-    /// own buffer.
+    /// Copies queued frames into `dst`, stopping at a frame boundary: §2 says a
+    /// frame must not span two carrier messages, so a buffer too small for the
+    /// next whole frame copies nothing and that frame stays queued. Size `dst`
+    /// from [`Client::pending_output_len`], which the ABI exports as
+    /// `waf_pending_output_len`.
     pub fn drain_output(&mut self, dst: &mut [u8]) -> usize {
-        let n = dst.len().min(self.out.len());
-        dst[..n].copy_from_slice(&self.out[..n]);
-        self.out.drain(..n);
-        n
+        let mut from = 0;
+        if self.out.starts_with(frame::PREFACE) {
+            // The preface is not a frame, but it is one unit: half of it is not
+            // a preface either.
+            if dst.len() < frame::PREFACE.len() {
+                return 0;
+            }
+            dst[..frame::PREFACE.len()].copy_from_slice(frame::PREFACE);
+            from = frame::PREFACE.len();
+        }
+        let mut written = from;
+        while from < self.out.len() {
+            let Ok(Some((_, used))) = frame::parse_frame(&self.out[from..], usize::MAX) else {
+                break;
+            };
+            if written + used > dst.len() {
+                break;
+            }
+            dst[written..written + used].copy_from_slice(&self.out[from..from + used]);
+            written += used;
+            from += used;
+        }
+        self.out.drain(..from);
+        written
     }
 
     /// Frames waiting to be sent. Lets a host size its buffer.
