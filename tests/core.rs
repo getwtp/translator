@@ -521,6 +521,35 @@ fn closed_streams_release_their_slot() {
 }
 
 #[test]
+fn an_inbound_datagram_is_answered_with_reset_and_the_connection_survives() {
+    // translator#4, §2.2: a v1 client that receives a DATAGRAM MUST RESET the
+    // stream with BLOCKED_BY_POLICY, and §16 requires that the connection
+    // survive a refused reserved feature.
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    c.on_bytes(&one(frame::DATAGRAM, 0, id, b"one datagram"))
+        .unwrap();
+
+    let f = frames(&c.take_output());
+    assert_eq!(f.len(), 1, "the DATAGRAM must be answered on the wire");
+    assert_eq!(f[0].0, frame::RESET);
+    assert_eq!(f[0].2, id, "the RESET is on the stream the peer named");
+    assert_eq!(
+        u16::from_le_bytes([f[0].3[0], f[0].3[1]]),
+        code::BLOCKED_BY_POLICY
+    );
+    assert_eq!(c.poll().closed, vec![(id, code::BLOCKED_BY_POLICY)]);
+    assert!(c.connection_error().is_none());
+
+    // The stream is refused, not the session: the next stream still works.
+    let next = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    assert_eq!(c.write(next, b"still here").unwrap(), 10);
+}
+
+#[test]
 fn reset_streams_release_their_slot() {
     // The other half of translator#1: a stream the peer reset is closed and
     // silent (§6), so it must not hold a slot either.

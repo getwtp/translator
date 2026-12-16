@@ -424,11 +424,18 @@ impl Client {
         if !self.streams.contains_key(&id) {
             return Err(self.ended_error(id));
         }
+        self.refuse_stream(id, code);
+        Ok(())
+    }
+
+    /// Ends a stream we will not serve, with the code §2.2 or §7 names for it:
+    /// retired locally, `RESET` on the wire, and reported to the host. §4.4
+    /// makes that the last frame the id ever carries.
+    pub(crate) fn refuse_stream(&mut self, id: StreamId, code: u16) {
         self.finish(id, Some(code));
         let payload = messages::reset_payload(code);
         frame::put_frame(&mut self.out, frame::RESET, 0, id, &payload);
         self.push_closed(id, code);
-        Ok(())
     }
 
     pub fn resolve(&mut self, host: &str) -> Result<u32> {
