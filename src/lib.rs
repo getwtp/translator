@@ -40,7 +40,7 @@ pub mod frame;
 
 mod client;
 
-pub use client::{Client, Config, ConnectOpts, Output, Resolved, StreamId};
+pub use client::{Client, Config, ConnectOpts, Output, PeerError, Resolved, StreamId};
 pub use frame::{put_frame, put_string, put_varint};
 
 /// v1 protocol version.

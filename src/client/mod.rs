@@ -63,6 +63,61 @@ pub struct Resolved {
     pub addrs: Vec<(u8, Vec<u8>)>,
 }
 
+/// What the peer said when it ended a stream or the connection: the code, the
+/// reason that travels with it (§4.4, §4.7, §4.8), and the retry hint §11 puts
+/// in that reason as `retry-after=<seconds>`.
+///
+/// A code on its own cannot tell a host whether "blocked" means "forever" or
+/// "in 30 s", which is the difference between backing off and hammering the
+/// relay.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerError {
+    pub code: u16,
+    /// At most §12's 128 bytes. Empty when the peer sent none.
+    pub reason: String,
+    /// Seconds the peer asked us to wait, when its reason carried the hint.
+    pub retry_after: Option<u32>,
+}
+
+impl PeerError {
+    pub fn new(code: u16, reason: &str) -> Self {
+        Self {
+            code,
+            reason: reason.to_string(),
+            retry_after: retry_after(reason),
+        }
+    }
+
+    /// Reads a code's `reason:string` the way §12 bounds it: at most 128 bytes,
+    /// cut on a character boundary, and not UTF-8 means lossy rather than an
+    /// error — the code is the part a host acts on.
+    pub fn parse(code: u16, reason: &[u8]) -> Self {
+        let mut text: String = String::from_utf8_lossy(reason).into_owned();
+        if text.len() > messages::MAX_REASON {
+            let mut end = messages::MAX_REASON;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        Self::new(code, &text)
+    }
+}
+
+/// §11: `THROTTLED` and `QUOTA_EXCEEDED` carry `retry-after=<seconds>` in the
+/// reason. A hint that is not a number is not a hint.
+fn retry_after(reason: &str) -> Option<u32> {
+    let at = reason.find("retry-after=")? + "retry-after=".len();
+    let digits: String = reason[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// What the host must do next. Every field is drained by `poll`.
 #[derive(Debug, Default)]
 pub struct Output {
@@ -112,7 +167,12 @@ pub struct Client {
     pub(crate) readable: BTreeSet<StreamId>,
     pub(crate) closed: Vec<(StreamId, u16)>,
     pub(crate) resolved: Vec<Resolved>,
-    pub(crate) conn_error: Option<u16>,
+    /// What the peer said when it ended a stream, by id, for the host to read
+    /// once it has the close from `poll`. Capped like the other queues a host
+    /// may never drain.
+    pub(crate) stream_errors: BTreeMap<StreamId, PeerError>,
+    /// The `ERROR` or `GOAWAY` that ended the connection, reason included.
+    pub(crate) conn_error: Option<PeerError>,
 }
 
 impl Client {
@@ -137,6 +197,7 @@ impl Client {
             readable: BTreeSet::new(),
             closed: Vec::new(),
             resolved: Vec::new(),
+            stream_errors: BTreeMap::new(),
             conn_error: None,
         };
         c.out.extend_from_slice(frame::PREFACE);
@@ -153,7 +214,28 @@ impl Client {
 
     /// Set when the peer sent `GOAWAY` or `ERROR`, or when we failed locally.
     pub fn connection_error(&self) -> Option<u16> {
-        self.conn_error
+        self.conn_error.as_ref().map(|e| e.code)
+    }
+
+    /// The `ERROR` or `GOAWAY` that ended the connection, with the peer's
+    /// reason and retry hint. `None` while the connection is still usable.
+    pub fn connection_error_detail(&self) -> Option<&PeerError> {
+        self.conn_error.as_ref()
+    }
+
+    /// What the peer said when it ended this stream. `None` for a stream that
+    /// closed cleanly, and for one the peer never reset.
+    pub fn stream_error(&self, id: StreamId) -> Option<&PeerError> {
+        self.stream_errors.get(&id)
+    }
+
+    /// Keeps the peer's word on a stream it ended, dropping the oldest past the
+    /// cap the other queues share.
+    pub(crate) fn record_stream_error(&mut self, id: StreamId, error: PeerError) {
+        if self.stream_errors.len() >= self.event_cap() {
+            self.stream_errors.pop_first();
+        }
+        self.stream_errors.insert(id, error);
     }
 
     pub fn take_output(&mut self) -> Vec<u8> {
@@ -250,10 +332,10 @@ impl Client {
     }
 
     pub fn open(&mut self, host: &str, port: u16, opts: ConnectOpts) -> Result<StreamId> {
-        if let Some(c) = self.conn_error {
+        if let Some(c) = self.conn_error.as_ref() {
             // After ERROR or GOAWAY the connection is going away: the spec says
             // no new streams, so refuse here instead of sending a doomed CONNECT.
-            return Err(Error::new(c, "connection closed"));
+            return Err(Error::new(c.code, "connection closed"));
         }
         if !self.hello_recv {
             return Err(Error::protocol("CONNECT before HELLO"));
@@ -425,6 +507,7 @@ impl Client {
             return Err(self.ended_error(id));
         }
         self.finish(id, Some(code));
+        self.record_stream_error(id, PeerError::new(code, ""));
         let payload = messages::reset_payload(code);
         frame::put_frame(&mut self.out, frame::RESET, 0, id, &payload);
         self.push_closed(id, code);
@@ -436,8 +519,8 @@ impl Client {
         // nothing but HELLO go out before the handshake, and a connection the
         // peer has ended takes no new requests. Both are answered at the call,
         // not by a relay that drops the carrier without a word.
-        if let Some(c) = self.conn_error {
-            return Err(Error::new(c, "connection closed"));
+        if let Some(c) = self.conn_error.as_ref() {
+            return Err(Error::new(c.code, "connection closed"));
         }
         if !self.hello_recv {
             return Err(Error::protocol("RESOLVE before HELLO"));

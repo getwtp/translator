@@ -374,6 +374,120 @@ fn a_refused_resolve_spends_no_request_id() {
 }
 
 #[test]
+fn a_reset_carries_its_reason_and_retry_hint_to_the_host() {
+    // §11: a client that cannot tell "blocked forever" from "try again in 30s"
+    // hammers the relay, so the hint has to survive the trip to the host.
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let reason = b"quota window; retry-after=30";
+    let mut payload = Vec::new();
+    frame::put_u16(&mut payload, code::THROTTLED);
+    payload.push(reason.len() as u8);
+    payload.extend_from_slice(reason);
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::RESET, 0, id, &payload);
+    c.on_bytes(&msg).unwrap();
+
+    assert_eq!(c.poll().closed, vec![(id, code::THROTTLED)]);
+    let err = c.stream_error(id).expect("the peer's reason is kept");
+    assert_eq!(err.code, code::THROTTLED);
+    assert_eq!(err.reason, "quota window; retry-after=30");
+    assert_eq!(err.retry_after, Some(30));
+}
+
+#[test]
+fn a_goaway_reason_reaches_the_streams_it_resets() {
+    let mut c = ready(4096, 65536);
+    let kept = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    let gone = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let mut payload = Vec::new();
+    frame::put_varint(&mut payload, kept);
+    frame::put_u16(&mut payload, code::THROTTLED);
+    let reason = b"retry-after=120 slow";
+    payload.push(reason.len() as u8);
+    payload.extend_from_slice(reason);
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::GOAWAY, 0, 0, &payload);
+    c.on_bytes(&msg).unwrap();
+
+    let connection = c.connection_error_detail().expect("GOAWAY says why");
+    assert_eq!(connection.code, code::THROTTLED);
+    assert_eq!(connection.reason, "retry-after=120 slow");
+    assert_eq!(connection.retry_after, Some(120));
+
+    // A stream the GOAWAY implicitly reset ends the same way the connection
+    // did, reason and hint included.
+    let reset = c.stream_error(gone).expect("the implicitly reset stream");
+    assert_eq!(reset.code, code::THROTTLED);
+    assert_eq!(reset.retry_after, Some(120));
+    assert_eq!(
+        c.stream_error(kept),
+        None,
+        "a stream still being served has no error"
+    );
+}
+
+#[test]
+fn an_error_frame_reason_reaches_the_host() {
+    let mut c = ready(4096, 65536);
+    let mut payload = Vec::new();
+    frame::put_u16(&mut payload, code::UNAUTHORIZED);
+    payload.push(9);
+    payload.extend_from_slice(b"bad token");
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::ERROR, 0, 0, &payload);
+    c.on_bytes(&msg).unwrap();
+
+    let err = c.connection_error_detail().expect("ERROR says why");
+    assert_eq!(err.code, code::UNAUTHORIZED);
+    assert_eq!(err.reason, "bad token");
+    assert_eq!(err.retry_after, None, "no hint in this reason");
+    assert_eq!(c.connection_error(), Some(code::UNAUTHORIZED));
+}
+
+#[test]
+fn a_reason_past_the_limit_is_cut_to_the_limit_and_a_bad_hint_is_no_hint() {
+    // §12 caps a reason at 128 bytes; a peer that sends more is cut, not
+    // trusted. A retry hint that is not a number is not a hint.
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let long = format!("{}retry-after=soon", "x".repeat(200));
+    assert_eq!(long.len(), 216, "within one length byte");
+    let mut payload = Vec::new();
+    frame::put_u16(&mut payload, code::DEST_TIMEOUT);
+    payload.push(long.len() as u8);
+    payload.extend_from_slice(long.as_bytes());
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::RESET, 0, id, &payload);
+    c.on_bytes(&msg).unwrap();
+
+    let err = c
+        .stream_error(id)
+        .expect("the cut reason is still a reason");
+    assert_eq!(err.reason.len(), 128);
+    assert_eq!(err.reason, "x".repeat(128));
+    assert_eq!(err.retry_after, None, "the hint was past the cut");
+}
+
+#[test]
+fn a_clean_close_records_no_peer_error() {
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::FIN, 0, id, &[]);
+    c.on_bytes(&msg).unwrap();
+    c.fin(id).unwrap();
+    assert_eq!(c.stream_error(id), None);
+}
+
+#[test]
 fn bad_preface_is_rejected() {
     let mut c = client();
     let err = c.on_bytes(b"NOPE/9\r\n").unwrap_err();

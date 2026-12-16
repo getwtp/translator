@@ -13,6 +13,7 @@
 //! let count = waf_poll(h, cap, 256);       // ready stream ids, u32 each
 //! let n = waf_take_closed(h, cap, 96);     // 6-byte records: stream, code
 //! let n = waf_take_resolved(h, cap, 512);  // id, status, then address entries
+//! let n = waf_peer_error(h, 0, cap, 512);  // why the connection ended
 //! ```
 //!
 //! Each of the three is taken separately and leftovers stay queued, so a host
@@ -23,7 +24,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use crate::{Client, Config, ConnectOpts, Error, Resolved};
+use crate::{Client, Config, ConnectOpts, Error, PeerError, Resolved};
 
 static CLIENTS: Mutex<BTreeMap<u32, Client>> = Mutex::new(BTreeMap::new());
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
@@ -32,6 +33,8 @@ static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 const WOULD_BLOCK: i32 = -11;
 /// Local condition: bad argument. Mirrors `EINVAL`.
 const INVALID: i32 = -22;
+/// Local condition: nothing recorded for that stream. Mirrors `ENOENT`.
+const MISSING: i32 = -2;
 
 fn map_err(e: Error) -> i32 {
     if e.code == 0 {
@@ -344,6 +347,64 @@ pub unsafe extern "C" fn waf_take_resolved(handle: u32, dst: *mut u8, cap: usize
 /// One closed-stream record: `stream:u32 | code:u16`.
 const CLOSED_RECORD: usize = 6;
 
+/// A peer-error record's fixed part: `code:u16 | retry_after:u32 | reason_len:u16`.
+const ERROR_HEAD: usize = 8;
+
+/// `retry_after` in a peer-error record when the peer gave no hint.
+const NO_RETRY_AFTER: u32 = u32::MAX;
+
+fn error_record_len(e: &PeerError) -> usize {
+    ERROR_HEAD + e.reason.len()
+}
+
+/// Writes the whole record when `cap` holds it, and always answers how long the
+/// record is: `cap = 0` is how a host sizes its buffer before the real call.
+fn put_error_record(dst: &mut [u8], e: &PeerError, cap: usize) -> i32 {
+    let len = error_record_len(e);
+    if cap >= len {
+        dst[..2].copy_from_slice(&e.code.to_le_bytes());
+        dst[2..6].copy_from_slice(&e.retry_after.unwrap_or(NO_RETRY_AFTER).to_le_bytes());
+        dst[6..8].copy_from_slice(&(e.reason.len() as u16).to_le_bytes());
+        dst[ERROR_HEAD..len].copy_from_slice(e.reason.as_bytes());
+    }
+    len as i32
+}
+
+/// The peer's error as one record:
+/// `code:u16 | retry_after:u32 | reason_len:u16 | reason`.
+///
+/// `stream = 0` asks for the connection's error, the way stream 0 carries
+/// connection-level frames; any other id asks for that stream's, which is the
+/// reason behind the code `waf_take_closed` reported. `retry_after` is seconds,
+/// or `0xffffffff` when the peer gave no hint (bare numbers, so the field reads
+/// as a `u32` at offset 2 without parsing).
+///
+/// Returns the record's length, so `cap = 0` sizes the buffer first; a record
+/// that does not fit in `cap` is not written at all. `-2` (`ENOENT`) means the
+/// peer recorded nothing there — a clean close, or an id it never reset — and
+/// `-22` (`EINVAL`) an unknown handle.
+///
+/// # Safety
+/// `dst`/`cap` must describe a writable buffer of at least `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn waf_peer_error(handle: u32, stream: u32, dst: *mut u8, cap: usize) -> i32 {
+    let out = bytes_mut(dst, cap);
+    match with(handle, |c| {
+        let found = if stream == 0 {
+            c.connection_error_detail()
+        } else {
+            c.stream_error(stream)
+        };
+        match found {
+            Some(e) => put_error_record(out, e, cap),
+            None => MISSING,
+        }
+    }) {
+        None => INVALID,
+        Some(n) => n,
+    }
+}
+
 /// A resolution record before its addresses: `id:u32 | status:u8 | count:u8`.
 const RESOLVED_HEAD: usize = 6;
 
@@ -463,6 +524,86 @@ mod tests {
         assert_eq!(buf[7], 4, "address length");
         assert_eq!(&buf[8..12], &[93, 184, 216, 34]);
         assert_eq!(waf_resolved_pending(handle), 0, "taken once, not twice");
+        waf_client_free(handle);
+    }
+
+    #[test]
+    fn a_peer_error_reaches_the_host_with_its_retry_hint() {
+        let handle = new_client();
+        let id = open(handle);
+
+        let reason = b"try later; retry-after=30";
+        let mut payload = Vec::new();
+        frame::put_u16(&mut payload, code::THROTTLED);
+        payload.push(reason.len() as u8);
+        payload.extend_from_slice(reason);
+        let mut msg = Vec::new();
+        frame::put_frame(&mut msg, frame::RESET, 0, id as u32, &payload);
+        feed(handle, &msg);
+
+        // Size first: the count and the code came through waf_take_closed, the
+        // reason and the hint are this record.
+        let want = unsafe { waf_peer_error(handle, id as u32, std::ptr::null_mut(), 0) };
+        assert_eq!(want as usize, 8 + reason.len(), "head plus reason");
+
+        let mut short = [0u8; 8];
+        assert_eq!(
+            unsafe { waf_peer_error(handle, id as u32, short.as_mut_ptr(), short.len()) },
+            want,
+            "a buffer too small still learns the size"
+        );
+        assert_eq!(short, [0u8; 8], "and is not written into");
+
+        let mut buf = vec![0u8; want as usize];
+        assert_eq!(
+            unsafe { waf_peer_error(handle, id as u32, buf.as_mut_ptr(), buf.len()) },
+            want
+        );
+        assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), code::THROTTLED);
+        assert_eq!(
+            u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]),
+            30,
+            "retry-after is a bare number at offset 2"
+        );
+        let len = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+        assert_eq!(len, reason.len());
+        assert_eq!(&buf[8..8 + len], reason);
+
+        // The connection's error is the same record on stream 0.
+        let mut payload = Vec::new();
+        frame::put_u16(&mut payload, code::UNAUTHORIZED);
+        payload.push(9);
+        payload.extend_from_slice(b"bad token");
+        let mut msg = Vec::new();
+        frame::put_frame(&mut msg, frame::ERROR, 0, 0, &payload);
+        feed(handle, &msg);
+
+        assert_eq!(waf_last_error(handle), code::UNAUTHORIZED as u32);
+        let want = unsafe { waf_peer_error(handle, 0, std::ptr::null_mut(), 0) };
+        assert_eq!(want, 8 + 9);
+        let mut buf = vec![0u8; want as usize];
+        assert_eq!(
+            unsafe { waf_peer_error(handle, 0, buf.as_mut_ptr(), buf.len()) },
+            want
+        );
+        assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), code::UNAUTHORIZED);
+        assert_eq!(
+            u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]),
+            NO_RETRY_AFTER,
+            "no hint given, no hint claimed"
+        );
+        assert_eq!(&buf[8..], b"bad token");
+
+        // A stream the peer never reset has no error, and an unknown handle is
+        // an invalid argument rather than a missing record.
+        assert_eq!(
+            unsafe { waf_peer_error(handle, 99, std::ptr::null_mut(), 0) },
+            MISSING
+        );
+        assert_eq!(
+            unsafe { waf_peer_error(0xdead, 0, std::ptr::null_mut(), 0) },
+            INVALID
+        );
         waf_client_free(handle);
     }
 

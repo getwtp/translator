@@ -158,6 +158,22 @@ pub fn parse_resolved(payload: &[u8]) -> Result<Resolved> {
     Ok(Resolved { id, status, addrs })
 }
 
+/// §12: max `reason` length, in bytes.
+pub const MAX_REASON: usize = 128;
+
+/// The `reason:string` that follows a code in `RESET`, `GOAWAY` and `ERROR`:
+/// one length byte plus that many bytes. Short, absent or overlong lengths are
+/// read as whatever bytes are actually there rather than failing the frame —
+/// the code travelled with it and is the part a host acts on.
+pub fn parse_reason(payload: &[u8], at: usize) -> &[u8] {
+    let Some(&len) = payload.get(at) else {
+        return &[];
+    };
+    let start = (at + 1).min(payload.len());
+    let end = (start + len as usize).min(payload.len());
+    &payload[start..end]
+}
+
 /// `RESET` payload: code plus an empty reason string.
 pub fn reset_payload(code: u16) -> Vec<u8> {
     let mut p = Vec::new();
