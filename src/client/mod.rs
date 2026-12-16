@@ -44,8 +44,12 @@ pub struct Client {
 impl Client {
     pub fn new(cfg: Config) -> Self {
         let mut session = Session::new(cfg.max_streams, cfg.token.clone());
-        let hello = handshake::offer(&cfg, &mut session);
+        // The host's first carrier is the transport it opened the session on, so
+        // it is the one that says whether a datagram can be lost: a host that
+        // created this client for datagrams is on a carrier that carries them.
+        let hello = handshake::offer(&cfg, &mut session, cfg.datagrams);
         let mut primary = Carrier::new(cfg.init_session_window);
+        primary.datagrams = cfg.datagrams;
         primary.preface();
         primary.queue(crate::frame::HELLO, 0, 0, &hello);
         primary.hello_sent = true;

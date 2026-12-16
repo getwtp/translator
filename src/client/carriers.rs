@@ -20,6 +20,25 @@ impl Client {
     /// attaching a second carrier to a version-1 connection, and §8.4 makes the
     /// token single-use, so there has to be one to present.
     pub fn attach(&mut self) -> Result<CarrierId> {
+        self.attach_offering(false)
+    }
+
+    /// Attaches the carrier that carries datagrams: its `HELLO` offers
+    /// `webtransport` and its datagram value, so the relay may put `DATAGRAM`
+    /// frames on it. Refused unless the host asked for datagrams at all, because
+    /// an offer the host will never use is a carrier we would have to keep alive
+    /// for nothing.
+    pub fn attach_datagram(&mut self) -> Result<CarrierId> {
+        if !self.cfg.datagrams {
+            return Err(Error::new(
+                crate::code::BLOCKED_BY_POLICY,
+                "datagrams not enabled",
+            ));
+        }
+        self.attach_offering(true)
+    }
+
+    fn attach_offering(&mut self, datagrams: bool) -> Result<CarrierId> {
         if let Some(c) = self.session.error() {
             return Err(Error::new(c.code, "session ended"));
         }
@@ -33,9 +52,9 @@ impl Client {
             // code 0 is what this crate uses for that (AGENTS.md rule 3).
             return Err(Error::new(0, "no session token to attach with"));
         }
-
-        let hello = handshake::offer(&self.cfg, &mut self.session);
+        let hello = handshake::offer(&self.cfg, &mut self.session, datagrams);
         let mut carrier = Carrier::new(self.cfg.init_session_window);
+        carrier.datagrams = datagrams;
         carrier.preface();
         carrier.queue(frame::HELLO, 0, 0, &hello);
         carrier.hello_sent = true;

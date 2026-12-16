@@ -4,7 +4,8 @@
 
 use crate::carrier::CarrierId;
 use crate::frame;
-use crate::session::Stream;
+use crate::session::{Kind, Stream};
+use crate::wire::connect;
 use crate::{code, Client, ConnectOpts, Error, Result, StreamId};
 
 use super::messages;
@@ -12,7 +13,33 @@ use super::messages;
 impl Client {
     /// Opens a stream on the primary carrier.
     pub fn open(&mut self, host: &str, port: u16, opts: ConnectOpts) -> Result<StreamId> {
-        self.open_on(self.primary, host, port, opts)
+        self.open_kind(self.primary, connect::TCP, Kind::Tcp, host, port, opts)
+    }
+
+    /// §6.5: opens a UDP association — a stream whose frames are `DATAGRAM`, one
+    /// address pair, opened by a `CONNECT` with `proto = 2`.
+    ///
+    /// Refused before anything goes out when the session did not offer datagrams,
+    /// because a relay that cannot carry the association would answer with a
+    /// reset the host cannot act on (draft 02 §5.3).
+    pub fn open_udp(&mut self, host: &str, port: u16, opts: ConnectOpts) -> Result<StreamId> {
+        self.open_udp_on(self.primary, host, port, opts)
+    }
+
+    /// Opens a UDP association on a chosen carrier. It belongs there for life,
+    /// exactly like a stream (§8.3), and only a carrier that offered the datagram
+    /// capability may carry it.
+    pub fn open_udp_on(
+        &mut self,
+        carrier: CarrierId,
+        host: &str,
+        port: u16,
+        opts: ConnectOpts,
+    ) -> Result<StreamId> {
+        if !self.cfg.datagrams {
+            return Err(Error::new(code::BLOCKED_BY_POLICY, "datagrams not enabled"));
+        }
+        self.open_kind(carrier, connect::UDP, Kind::Udp, host, port, opts)
     }
 
     /// Opens a stream on a chosen carrier. The `CONNECT` goes out there and the
@@ -21,6 +48,18 @@ impl Client {
     pub fn open_on(
         &mut self,
         carrier: CarrierId,
+        host: &str,
+        port: u16,
+        opts: ConnectOpts,
+    ) -> Result<StreamId> {
+        self.open_kind(carrier, connect::TCP, Kind::Tcp, host, port, opts)
+    }
+
+    fn open_kind(
+        &mut self,
+        carrier: CarrierId,
+        proto: u8,
+        kind: Kind,
         host: &str,
         port: u16,
         opts: ConnectOpts,
@@ -54,9 +93,9 @@ impl Client {
 
         // Built before the id is handed out: an option the encoder refuses must
         // not leave a stream id spent on a stream that was never opened.
-        let payload = messages::connect_payload(host, port, &opts)?;
+        let payload = messages::connect_payload(proto, host, port, &opts)?;
         let id = self.session.allocate()?;
-        let stream = Stream::new(carrier, peer_window, self.cfg.init_stream_window);
+        let stream = Stream::new(carrier, peer_window, self.cfg.init_stream_window, kind);
         self.session.insert(id, stream);
         self.queue(carrier, frame::CONNECT, 0, id, &payload);
         Ok(id)
@@ -90,6 +129,92 @@ impl Client {
         }
         self.flush(id);
         Ok(n)
+    }
+
+    /// Sends one datagram on an association (§6.5). `Ok(false)` means it was
+    /// dropped rather than sent: §5.2 makes a datagram best effort, so one over
+    /// the peer's `max_datagram`, or an association on a carrier that agreed no
+    /// size, loses the datagram and nothing else.
+    pub fn write_datagram(&mut self, id: StreamId, payload: &[u8]) -> Result<bool> {
+        let Some(carrier) = self.session.stream_carrier(id) else {
+            return Err(self.session.ended_error(id));
+        };
+        let Some(s) = self.session.stream_mut(id) else {
+            return Err(self.session.ended_error(id));
+        };
+        if s.kind != Kind::Udp {
+            return Err(Error::protocol("stream is not an association"));
+        }
+        let Some(c) = self.carriers.get(&carrier) else {
+            return Err(self.session.ended_error(id));
+        };
+        if !c.datagrams {
+            // §5.3: a DATAGRAM belongs on a carrier that offered to carry one,
+            // and this one did not.
+            return Err(Error::new(
+                code::BLOCKED_BY_POLICY,
+                "carrier cannot carry datagrams",
+            ));
+        }
+        let max = c.peer.as_ref().map(|p| p.max_datagram).unwrap_or(0);
+        if max == 0 || payload.len() > usize::from(max) {
+            return Ok(false);
+        }
+        self.queue(carrier, frame::DATAGRAM, 0, id, payload);
+        Ok(true)
+    }
+
+    /// The oldest datagram on an association, and its length. `Ok(None)` means
+    /// none is queued.
+    ///
+    /// A datagram is consumed only when `out` holds all of it: a boundary the
+    /// host cannot see is a datagram it cannot frame, so a short buffer is
+    /// answered with the length and the datagram stays queued for the next call.
+    pub fn read_datagram(&mut self, id: StreamId, out: &mut [u8]) -> Result<Option<usize>> {
+        let Some(kind) = self.session.stream_kind(id) else {
+            return Err(self.session.ended_error(id));
+        };
+        if kind != Kind::Udp {
+            return Err(Error::protocol("stream is not an association"));
+        }
+        let (len, ready) = {
+            let Some(s) = self.session.stream_mut(id) else {
+                return Err(self.session.ended_error(id));
+            };
+            let Some(len) = s.datagram().map(<[u8]>::len) else {
+                return Ok(None);
+            };
+            if len > out.len() {
+                return Ok(Some(len));
+            }
+            if let Some(d) = s.take_datagram() {
+                out[..d.len()].copy_from_slice(&d);
+            }
+            (len, s.has_datagram())
+        };
+        if ready {
+            self.session.mark_readable(id);
+        } else {
+            self.session.unmark_readable(id);
+        }
+        Ok(Some(len))
+    }
+
+    /// The length of the datagram a [`Client::read_datagram`] would return, so a
+    /// host can size its buffer for the boundary rather than guess.
+    pub fn datagram_len(&self, id: StreamId) -> Option<usize> {
+        self.session
+            .stream(id)
+            .filter(|s| s.kind == Kind::Udp)
+            .and_then(|s| s.datagram().map(<[u8]>::len))
+    }
+
+    /// True when a datagram is queued on this association.
+    pub fn datagram_pending(&self, id: StreamId) -> bool {
+        self.session
+            .stream(id)
+            .map(|s| s.kind == Kind::Udp && s.has_datagram())
+            .unwrap_or(false)
     }
 
     /// Copies up to `out.len()` bytes. `Ok(0)` means end of stream.

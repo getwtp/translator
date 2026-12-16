@@ -1,5 +1,20 @@
+use std::collections::VecDeque;
+
 use crate::carrier::CarrierId;
 use crate::{code, Error, Result};
+
+/// Datagrams one association holds unread. A datagram's loss is never an error
+/// (§5.2), so the queue is bounded and the oldest is dropped when a host stops
+/// reading: an association must not be able to grow the core's memory.
+pub const MAX_DATAGRAMS: usize = 64;
+
+/// What a stream carries, fixed at `CONNECT` (§6.5): ordered bytes, or one
+/// connected UDP association's datagrams.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Tcp,
+    Udp,
+}
 
 /// One stream's state: credit in both directions, bytes waiting to go out, bytes
 /// that arrived but have not been read yet, and the carrier it is pinned to.
@@ -23,10 +38,20 @@ pub struct Stream {
     pub sent_offset: u32,
     /// §7.2: bytes received in order, which is where the peer must resume from.
     pub recv_offset: u32,
+    /// §6.5: `DATA` or `DATAGRAM`, decided by the `CONNECT` that made it.
+    pub kind: Kind,
+    /// Datagrams that arrived and have not been read, oldest first, with their
+    /// boundaries intact (§5.2).
+    datagrams: VecDeque<Vec<u8>>,
 }
 
 impl Stream {
-    pub fn new(carrier: CarrierId, peer_init_window: u32, our_recv_window: u32) -> Self {
+    pub fn new(
+        carrier: CarrierId,
+        peer_init_window: u32,
+        our_recv_window: u32,
+        kind: Kind,
+    ) -> Self {
         Self {
             carrier,
             send_window: peer_init_window as i64,
@@ -39,7 +64,35 @@ impl Stream {
             eof_seen: false,
             sent_offset: 0,
             recv_offset: 0,
+            kind,
+            datagrams: VecDeque::new(),
         }
+    }
+
+    /// One datagram for the application. `false` means the queue was full and
+    /// the oldest was dropped: a loss is not an error, and the queue is the
+    /// bound on what an unread association costs.
+    pub fn push_datagram(&mut self, payload: Vec<u8>) -> bool {
+        let kept = self.datagrams.len() < MAX_DATAGRAMS;
+        if !kept {
+            self.datagrams.pop_front();
+        }
+        self.datagrams.push_back(payload);
+        kept
+    }
+
+    pub fn has_datagram(&self) -> bool {
+        !self.datagrams.is_empty()
+    }
+
+    /// The oldest datagram, without taking it: a host that handed a short buffer
+    /// asks again with a bigger one rather than losing the boundary.
+    pub fn datagram(&self) -> Option<&[u8]> {
+        self.datagrams.front().map(Vec::as_slice)
+    }
+
+    pub fn take_datagram(&mut self) -> Option<Vec<u8>> {
+        self.datagrams.pop_front()
     }
 
     /// True once the stream can carry nothing more in either direction: both

@@ -22,6 +22,10 @@ pub struct Config {
     /// Largest `DATAGRAM` payload we accept. Reserved and `0` in v1 (draft 01
     /// §4.1); the v2 default is 1200 (draft 02 §11).
     pub max_datagram: u16,
+    /// §3.5: offer the datagram capabilities, attach carriers that carry them,
+    /// and accept `DATAGRAM` frames. Off by default, so a host that never wants
+    /// UDP keeps the HELLO it has always sent and every datagram stays refused.
+    pub datagrams: bool,
 }
 
 impl Default for Config {
@@ -34,6 +38,7 @@ impl Default for Config {
             token: Vec::new(),
             version: crate::VERSION_MAX,
             max_datagram: crate::wire::MAX_DATAGRAM_V2,
+            datagrams: false,
         }
     }
 }
