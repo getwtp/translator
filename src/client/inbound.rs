@@ -107,8 +107,11 @@ impl Client {
                 Ok(())
             }
             frame::DATAGRAM => {
-                // Reserved in v1: reject the stream, keep the connection.
-                self.push_closed(stream, code::BLOCKED_BY_POLICY);
+                // §2.2: v1 has no datagrams, so a peer sending one is newer than
+                // us. The stream is refused with RESET/BLOCKED_BY_POLICY and the
+                // connection survives, which §16 makes a required vector: a
+                // reserved feature must never kill a session.
+                self.refuse_stream(stream, code::BLOCKED_BY_POLICY);
                 Ok(())
             }
             frame::CONNECT => Err(Error::protocol("the relay may not open streams")),
@@ -199,10 +202,17 @@ impl Client {
         }
 
         // A window for a closed stream is ignored, not an error.
-        let Some(s) = self.streams.get_mut(&id) else {
-            return Ok(());
+        let overflowed = match self.streams.get_mut(&id) {
+            Some(s) => !s.grant(inc),
+            None => return Ok(()),
         };
-        s.grant(inc);
+        if overflowed {
+            // §7: a window past 2^31-1 means the peer lost track of what it
+            // granted, so the stream is reset rather than given a larger
+            // allowance than the protocol has.
+            self.refuse_stream(id, code::FLOW_CONTROL_ERROR);
+            return Ok(());
+        }
         self.flush(id);
         Ok(())
     }
