@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.5.1 — 2026-12-16
+
+One fix and nothing else. No frame, field, vector, capability value or `waf_*`
+export changed; the export count is 23 before and after, and a host that reads
+unconditionally sees the same bytes and the same `Ok(0)`.
+
+### Fixed
+
+- **The end of a half-closed stream is reported to the host.** When the peer's
+  `FIN` completed a stream this side had already finished, `finish` retired it
+  through `Session::retire`, which withdraws the stream's readiness event — the
+  one `on_fin` had just set. A host that reads only when polled, which is what
+  `waf_poll` and `browser/wtp.js` are for, then answered `WOULD_BLOCK` forever
+  while the end of stream sat in the ended-stream table, unannounced; an
+  unconditional read found it all along. A stream that retires cleanly with its
+  end of stream unread now keeps that one readiness event — `finish` restores it
+  after retirement and the read that takes the answer clears it, so the host sees
+  exactly one announcement and one `Ok(0)`. `Session::retire` also drops the
+  readiness of the ended-stream entry it evicts past the cap, so a poll never
+  names a stream a read can no longer answer. (#31)
+
+### Not in this release
+
+Track A of draft 02 is still unfinished, exactly as in 1.5.0, and this patch
+does not move any of it:
+
+- **Resumption and replay buffers (A5).** `RESUME` and `RESUMED` decode and
+  encode, but nothing stores what it would have to replay and no closed stream
+  can be picked up again.
+- **Datagrams and `CONNECT proto = 2` (A3).** `DATAGRAM` is a codec and a
+  refusal; a session opens TCP streams only and the relay-side quotas an
+  association would need do not exist.
+- **Weight scheduling across carriers (A4).** A session may hold several
+  carriers, but its streams are pinned where their `CONNECT` went and the
+  session drains them; it does not choose among carriers by weight.
+
+A stream closed by `GOAWAY` or `ERROR` is still reported only through the closed
+queue, not as readiness, because it carries a code rather than a clean end.
+
 ## 1.5.0 — 2026-12-16
 
 The session/carrier split of draft 02 §8, and version negotiation in `HELLO`
