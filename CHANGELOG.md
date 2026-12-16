@@ -1,18 +1,34 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 — 2026-12-15
 
-Audit findings in the data path, all of them cases where a v1 client did
-something the peer can only read as a protocol violation.
+A minor release because the ABI gained two symbols, not because anything on the
+wire moved. Audit findings in the data path, all of them cases where a v1 client
+did something the peer can only read as a protocol violation, plus the two calls
+a host needs to see a whole frame and to be told why a stream ended.
 
 ### Added
 
-- `waf_pending_output_len`: bytes of frames waiting for `waf_take_output`, so a
-  host can size its buffer for whole frames. Additive; nothing declared before
-  changes.
+- `waf_pending_output_len(handle)`: bytes of frames waiting for
+  `waf_take_output`, so a host can size its buffer for whole frames instead of
+  guessing a growth factor. Additive; nothing declared before changes.
+- `waf_peer_error(handle, stream, dst, cap)`: the reason the peer gave, as one
+  record `code:u16 | retry_after:u32 | reason_len:u16 | reason`. `stream = 0`
+  asks for the connection's error — the `ERROR` or `GOAWAY` — and any other id
+  asks about that stream, keyed by the id the closed queue already reports.
+  `retry_after` is the seconds §11 puts in `ERROR`'s reason as
+  `retry-after=<n>`, or `0xffffffff` when the peer gave none; `cap = 0` answers
+  the record's length so a host sizes first, and `-2` means the peer recorded
+  nothing there. The core used to read the code and drop every byte after it, so
+  no host could back off when a peer asked it to and a failed stream was a number
+  with no explanation.
 
 ### Fixed
 
+- `resolve()` is gated on the handshake the way `open()` already was: before the
+  peer's `HELLO`, or on a connection the peer ended, it fails at the call
+  instead of putting a `RESOLVE` ahead of the handshake (§4.1) and leaving the
+  host to read an unexplained disconnect. A refused call spends no request id.
 - An inbound `DATAGRAM` is answered with `RESET`/`BLOCKED_BY_POLICY` and the
   connection survives (§2.2, §16). It used to be recorded locally only: nothing
   on the wire, and the stream stayed open for later `DATA`.
@@ -26,6 +42,30 @@ something the peer can only read as a protocol violation.
   returns that reset's code and sends nothing. 1.2.0 already retired reset
   streams, which fixed this as a side effect; the audit's reproduction,
   `05 00 01 00` on a reset id, is now a regression test.
+- A zero-length read no longer consumes the peer's end of stream. Reading into
+  a zero-byte buffer marked it read, so a host that sized its buffer wrong lost
+  the close and was never told to come back; the call now answers `0` and leaves
+  the stream alone.
+- The vendored vectors are pinned by digest. `the_vendored_vectors_are_the_contract`
+  compared against `../spec/vectors.json`, which never exists now that this is its
+  own repository, so it returned early on every run and a stale `tests/vectors.json`
+  passed green while README and AGENTS both promised it could not. `VENDORED_SHA256`
+  records the digest the file had in the contract repository at the copy, line
+  endings normalised so a Windows checkout and a Linux one agree, and the `HELLO`
+  and `CONNECT` vector sections — the fields the encoder writes by hand — are now
+  encoded through the public API and compared field by field.
+- Every `waf_*` export has a test. The whole surface crossed the boundary with
+  none: nine tests now drive it the way a host does — handshake, open, write,
+  poll, read, fin, reset, the close and peer-error records — and cover what a
+  host reaches by accident: an unknown handle, null and zero-length buffers, a
+  hostname that is not UTF-8, and a buffer too small for a whole record. The two
+  worked examples compile on every `cargo test` instead of being marked `ignore`,
+  so a signature change is a red build.
+- The release job refuses a tag that disagrees with `Cargo.toml`. It took the tag
+  name as the version and published whatever the commit built, so a tag pushed on
+  a commit that forgot the bump shipped an artifact from the old version, and
+  consumers pin the tag rather than the content. It also stops swallowing every
+  failure with `|| true`, which turned an auth or API error into an empty release.
 
 ## 1.2.0 — 2026-12-15
 
