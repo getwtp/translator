@@ -1072,6 +1072,46 @@ fn a_read_that_empties_a_stream_takes_it_off_the_ready_set() {
 }
 
 #[test]
+fn a_half_closed_stream_reports_its_end_when_the_peer_finishes() {
+    // translator#31: the host half-closes with `FIN` and then waits on the
+    // readiness set for the next thing to read. The peer's `FIN` is the last
+    // event, and it completes the stream, so the end of stream is the one thing
+    // there is to report. Retiring the stream without it leaves a host that
+    // reads only when polled waiting forever on a stream that has already ended.
+    let mut c = roomy();
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    c.on_bytes(&one(frame::DATA, 0, id, b"bye")).unwrap();
+
+    let mut buf = [0u8; 8];
+    assert_eq!(c.read(id, &mut buf).unwrap(), 3);
+    c.fin(id).unwrap();
+    c.take_output();
+    assert!(
+        c.poll().readable.is_empty(),
+        "nothing to read until the peer finishes"
+    );
+
+    c.on_bytes(&one(frame::FIN, 0, id, &[])).unwrap();
+
+    assert_eq!(
+        c.poll().readable,
+        vec![id],
+        "the end of stream is a readiness event like any other"
+    );
+    assert_eq!(c.read(id, &mut buf).unwrap(), 0, "end of stream");
+    assert!(
+        c.poll().readable.is_empty(),
+        "and it is reported exactly once"
+    );
+    assert_eq!(
+        c.read(id, &mut buf).unwrap_err().code,
+        code::INVALID_STREAM,
+        "after the one answer the id is unknown, not ready again"
+    );
+}
+
+#[test]
 fn a_finished_stream_stays_ready_until_its_end_is_read() {
     // A poll-driven host learns about the end of a stream the same way it learns
     // about bytes: the stream is reported ready, and the read says 0.
