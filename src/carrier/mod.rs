@@ -65,6 +65,10 @@ pub struct Carrier {
     pub windows: Windows,
     pub ping: Ping,
     pub life: Life,
+    /// §3.5.1: this carrier's `HELLO` offered `webtransport-datagram` (value 4),
+    /// so a `DATAGRAM` on it is the transport we agreed to. Set when the `HELLO`
+    /// is built, because that is when the offer is fixed.
+    pub datagrams: bool,
     /// Frames queued for this carrier, which is the only place they may go.
     pub out: Vec<u8>,
     /// Bytes that arrived and are not yet whole frames.
@@ -84,6 +88,7 @@ impl Carrier {
             windows: Windows::new(init_session_window),
             ping: Ping::default(),
             life: Life::Open,
+            datagrams: false,
             out: Vec::new(),
             inbuf: Vec::new(),
         }

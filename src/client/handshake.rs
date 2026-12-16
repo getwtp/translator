@@ -16,17 +16,30 @@ use crate::{code, Client, Config, Error, PeerError, Result, VERSION};
 
 use crate::carrier::{CarrierId, Peer};
 
-/// The carriers this half will attach or serve (§3.5.1). One WebSocket carrier
-/// exists today; `webtransport` (values 3 and 4) joins this list when it lands.
-fn client_caps() -> Vec<Cap> {
-    vec![
-        Cap::new(caps::CARRIER, false, &[caps::CARRIER_WS]),
+/// The carriers this half will attach or serve (§3.5.1). A WebSocket carrier
+/// always; a `webtransport` one when the host asked for datagrams, and value `4`
+/// with it, because a carrier that cannot lose a datagram cannot carry one.
+fn client_caps(datagrams: bool) -> Vec<Cap> {
+    let mut carrier = vec![caps::CARRIER_WS];
+    if datagrams {
+        carrier.push(caps::CARRIER_WEBTRANSPORT);
+        carrier.push(caps::CARRIER_WEBTRANSPORT_DATAGRAM);
+    }
+    let mut caps = vec![
+        Cap::new(caps::CARRIER, false, &carrier),
         // §3.5.2: weights are declared advisory by `0` and honoured by `1`. The
         // client sets weights on `CONNECT` either way; the relay is the side that
         // schedules by them, and this is the offer the pinned
         // `caps-v1-downgrade` vector describes.
         Cap::new(caps::PRIORITY, false, &[1]),
-    ]
+    ];
+    if datagrams {
+        // §3.5.2: `0` is best effort, which is what a carrier that can drop
+        // allows. Required, because an association whose datagrams the peer will
+        // not let itself lose is an association the host cannot rely on.
+        caps.push(Cap::new(caps::DATAGRAM_RELIABILITY, false, &[0]));
+    }
+    caps
 }
 
 /// The `HELLO` this half sends on one carrier.
@@ -35,7 +48,7 @@ fn client_caps() -> Vec<Cap> {
 /// about a session; a later one presents the single-use token the last `HELLO`
 /// response issued and, because the session already knows it is v2, writes the
 /// version-2 caps encoding (§3.4, §8.4).
-pub(crate) fn offer(cfg: &Config, session: &mut Session) -> Vec<u8> {
+pub(crate) fn offer(cfg: &Config, session: &mut Session, datagrams: bool) -> Vec<u8> {
     let settled_v2 = session.version() == Some(VERSION_V2);
     let h = hello::Hello {
         version: cfg.version,
@@ -58,7 +71,7 @@ pub(crate) fn offer(cfg: &Config, session: &mut Session) -> Vec<u8> {
         // vector carries an empty list, and a v2 client's offer is the pinned
         // `caps-v1-downgrade` one.
         caps: if cfg.version >= VERSION_V2 {
-            client_caps()
+            client_caps(datagrams)
         } else {
             Vec::new()
         },

@@ -13,8 +13,8 @@ use super::{ConnectOpts, Resolved};
 /// against that byte in the codec. A value that does not fit is an error the
 /// caller can see, never a wrapped length that makes the relay read the value's
 /// bytes as further options.
-pub fn connect_payload(host: &str, port: u16, opts: &ConnectOpts) -> Result<Vec<u8>> {
-    connect::encode(connect::TCP, host, port, opts)
+pub fn connect_payload(proto: u8, host: &str, port: u16, opts: &ConnectOpts) -> Result<Vec<u8>> {
+    connect::encode(proto, host, port, opts)
 }
 
 pub fn resolve_payload(id: u32, host: &str) -> Result<Vec<u8>> {

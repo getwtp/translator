@@ -91,6 +91,10 @@ pub unsafe extern "C" fn waf_dealloc(ptr: *mut u8, len: usize) {
     }
 }
 
+/// A `waf_client_new_flags` bit: offer datagrams. Until it is set, this client
+/// sends the `HELLO` it has always sent and refuses every `DATAGRAM` (§5.3).
+pub const FLAG_DATAGRAMS: u32 = 0x1;
+
 /// Creates a client. Returns 0 when the arguments are unusable.
 ///
 /// # Safety
@@ -104,6 +108,35 @@ pub unsafe extern "C" fn waf_client_new(
     token_ptr: *const u8,
     token_len: usize,
 ) -> u32 {
+    waf_client_new_flags(
+        max_streams,
+        init_stream_window,
+        init_session_window,
+        max_frame,
+        token_ptr,
+        token_len,
+        0,
+    )
+}
+
+/// Creates a client with a flags word.
+///
+/// A separate export, so every host that calls `waf_client_new` keeps the exact
+/// behaviour it has: the ABI is a contract and this is an addition. Every bit
+/// outside [`FLAG_DATAGRAMS`] is reserved and zero.
+///
+/// # Safety
+/// `token_ptr`/`token_len` must describe a readable buffer, or be null and 0.
+#[no_mangle]
+pub unsafe extern "C" fn waf_client_new_flags(
+    max_streams: u32,
+    init_stream_window: u32,
+    init_session_window: u32,
+    max_frame: u32,
+    token_ptr: *const u8,
+    token_len: usize,
+    flags: u32,
+) -> u32 {
     let cfg = Config {
         max_streams: max_streams.max(1),
         init_stream_window: init_stream_window.max(1),
@@ -114,6 +147,7 @@ pub unsafe extern "C" fn waf_client_new(
         // it supports, and a v1 answer makes this an ordinary v1 client.
         version: crate::VERSION_MAX,
         max_datagram: crate::wire::MAX_DATAGRAM_V2,
+        datagrams: flags & FLAG_DATAGRAMS != 0,
     };
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut clients) = CLIENTS.lock() {
@@ -209,6 +243,86 @@ pub unsafe extern "C" fn waf_open_ex(
         None => INVALID,
         Some(Err(e)) => map_err(e),
         Some(Ok(id)) => id as i32,
+    }
+}
+
+/// Opens a UDP association: a stream whose frames are `DATAGRAM`, one address
+/// pair (draft 02 §6.5). Returns the stream id, or a negative code — including
+/// `-BLOCKED_BY_POLICY` when this client was not created with
+/// [`FLAG_DATAGRAMS`], so a host learns before a `CONNECT` goes out rather than
+/// from a reset it cannot act on.
+///
+/// # Safety
+/// `host_ptr`/`host_len` must describe a UTF-8 buffer.
+#[no_mangle]
+pub unsafe extern "C" fn waf_open_udp(
+    handle: u32,
+    host_ptr: *const u8,
+    host_len: usize,
+    port: u16,
+) -> i32 {
+    let host = match std::str::from_utf8(bytes(host_ptr, host_len)) {
+        Ok(h) => h.to_string(),
+        Err(_) => return INVALID,
+    };
+    match with(handle, |c| c.open_udp(&host, port, ConnectOpts::default())) {
+        None => INVALID,
+        Some(Err(e)) => map_err(e),
+        Some(Ok(id)) => id as i32,
+    }
+}
+
+/// Sends one datagram on an association. Returns 1 when it went out, 0 when it
+/// was dropped (§5.2 makes a datagram best effort: over the peer's limit is a
+/// loss, not an error), or a negative code.
+///
+/// # Safety
+/// `ptr`/`len` must describe a readable buffer.
+#[no_mangle]
+pub unsafe extern "C" fn waf_send_datagram(
+    handle: u32,
+    stream: u32,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let data = bytes(ptr, len);
+    match with(handle, |c| c.write_datagram(stream, data)) {
+        None => INVALID,
+        Some(Err(e)) => map_err(e),
+        Some(Ok(true)) => 1,
+        Some(Ok(false)) => 0,
+    }
+}
+
+/// The length of the datagram waiting on an association, or 0 when none is
+/// queued, so a host can size the buffer for a whole boundary.
+#[no_mangle]
+pub extern "C" fn waf_datagram_len(handle: u32, stream: u32) -> i32 {
+    with(handle, |c| c.datagram_len(stream).unwrap_or(0) as i32).unwrap_or(INVALID)
+}
+
+/// Reads one datagram from an association. Returns its length, `-11` when none
+/// is queued, or a negative code.
+///
+/// The datagram is consumed only when `cap` holds all of it: a shorter buffer
+/// gets the length back and the datagram stays queued, so the boundary is never
+/// cut into two reads the host would have to guess how to join.
+///
+/// # Safety
+/// `ptr`/`cap` must describe a writable buffer.
+#[no_mangle]
+pub unsafe extern "C" fn waf_recv_datagram(
+    handle: u32,
+    stream: u32,
+    ptr: *mut u8,
+    cap: usize,
+) -> i32 {
+    let out = bytes_mut(ptr, cap);
+    match with(handle, |c| c.read_datagram(stream, out)) {
+        None => INVALID,
+        Some(Err(e)) => map_err(e),
+        Some(Ok(None)) => WOULD_BLOCK,
+        Some(Ok(Some(n))) => n as i32,
     }
 }
 
@@ -550,6 +664,145 @@ mod tests {
         let mut msg = Vec::new();
         frame::put_frame(&mut msg, frame::DATA, 0, id, payload);
         msg
+    }
+
+    /// A version-2 relay's `HELLO`: one `ws` carrier, a one-time session token,
+    /// and the 1200-byte datagram limit §11 puts in a v2 `HELLO`.
+    fn hello_v2() -> Vec<u8> {
+        use crate::wire::caps::{Encoding, CARRIER};
+        use crate::wire::hello::{encode, Hello};
+        let h = Hello {
+            version: 2,
+            session: b"tok-1".to_vec(),
+            token: Vec::new(),
+            max_streams: 256,
+            init_stream_window: 262_144,
+            init_session_window: 8_388_608,
+            max_frame: 65_536,
+            max_datagram: crate::wire::MAX_DATAGRAM_V2,
+            caps: vec![crate::wire::caps::Cap::new(CARRIER, false, &[1])],
+        };
+        let mut out = frame::PREFACE.to_vec();
+        frame::put_frame(
+            &mut out,
+            frame::HELLO,
+            0,
+            0,
+            &encode(&h, Encoding::V2).unwrap(),
+        );
+        out
+    }
+
+    fn datagram(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut msg = Vec::new();
+        frame::put_frame(&mut msg, frame::DATAGRAM, 0, id, payload);
+        msg
+    }
+
+    /// Everything queued for the host's carrier, taken whole.
+    fn output(handle: u32) -> Vec<u8> {
+        let len = waf_pending_output_len(handle) as usize;
+        let mut buf = vec![0u8; len];
+        let n = unsafe { waf_take_output(handle, buf.as_mut_ptr(), len) } as usize;
+        buf.truncate(n);
+        buf
+    }
+
+    /// The frames in `bytes` as `(kind, flags, stream, payload)`.
+    fn out_frames(bytes: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+        let mut buf = bytes;
+        if buf.starts_with(frame::PREFACE) {
+            buf = &buf[frame::PREFACE.len()..];
+        }
+        let mut out = Vec::new();
+        let mut offset = 0;
+        while offset < buf.len() {
+            let (f, used) = frame::parse_frame(&buf[offset..], 1 << 20)
+                .unwrap()
+                .expect("frame");
+            out.push((f.kind, f.flags, f.stream, f.payload.to_vec()));
+            offset += used;
+        }
+        out
+    }
+
+    fn new_client_flags(flags: u32) -> u32 {
+        let handle = unsafe {
+            waf_client_new_flags(256, 262_144, 8_388_608, 65_536, std::ptr::null(), 0, flags)
+        };
+        assert_ne!(handle, 0);
+        feed(handle, &hello_v2());
+        output(handle);
+        handle
+    }
+
+    /// The whole datagram path as a host reaches it: a flag on creation, an
+    /// association, a datagram in, a datagram out. Every step is a `waf_*` call
+    /// because a host that cannot ask through them is a host with no UDP at all.
+    #[test]
+    fn a_host_can_ask_for_a_datagram_through_the_abi() {
+        let handle = new_client_flags(FLAG_DATAGRAMS);
+        let id = unsafe { waf_open_udp(handle, b"127.0.0.1".as_ptr(), 9, 5000) };
+        assert!(id > 0, "waf_open_udp returns a stream id, got {id}");
+
+        let sent = out_frames(&output(handle));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, frame::CONNECT);
+        assert_eq!(sent[0].2, id as u32);
+        let req = crate::wire::connect::parse(&sent[0].3).unwrap();
+        assert_eq!(req.proto, crate::wire::connect::UDP, "§6.5: proto = 2");
+
+        feed(handle, &datagram(id as u32, b"hi"));
+        assert_eq!(waf_datagram_len(handle, id as u32), 2);
+        assert_eq!(
+            unsafe { waf_recv_datagram(handle, id as u32, std::ptr::null_mut(), 0) },
+            2,
+            "a zero buffer sizes the datagram without taking it"
+        );
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            unsafe { waf_recv_datagram(handle, id as u32, buf.as_mut_ptr(), buf.len()) },
+            2
+        );
+        assert_eq!(&buf[..2], b"hi");
+        assert_eq!(
+            unsafe { waf_recv_datagram(handle, id as u32, buf.as_mut_ptr(), buf.len()) },
+            WOULD_BLOCK,
+            "and then there is nothing left to read"
+        );
+
+        assert_eq!(
+            unsafe { waf_send_datagram(handle, id as u32, b"ping".as_ptr(), 4) },
+            1
+        );
+        let sent = out_frames(&output(handle));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, frame::DATAGRAM);
+        assert_eq!(sent[0].2, id as u32);
+        assert_eq!(sent[0].3, b"ping");
+
+        let big = vec![0xa5u8; usize::from(crate::wire::MAX_DATAGRAM_V2) + 1];
+        assert_eq!(
+            unsafe { waf_send_datagram(handle, id as u32, big.as_ptr(), big.len()) },
+            0,
+            "§5.2: over the peer's limit is a loss, not an error"
+        );
+        assert_eq!(waf_pending_output_len(handle), 0, "and it never went out");
+        waf_client_free(handle);
+    }
+
+    #[test]
+    fn a_host_that_never_asked_is_told_no_before_a_connect_goes_out() {
+        let handle = new_client_flags(0);
+        output(handle);
+        let refused = unsafe { waf_open_udp(handle, b"127.0.0.1".as_ptr(), 9, 5000) };
+        assert_eq!(refused, -(code::BLOCKED_BY_POLICY as i32));
+        assert_eq!(
+            waf_pending_output_len(handle),
+            0,
+            "no CONNECT for an association this client never offered"
+        );
+        waf_client_free(handle);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 use crate::carrier::{CarrierId, Inbound, Life};
 use crate::frame;
+use crate::session::Kind;
 use crate::{code, Client, Error, PeerError, Result, StreamId};
 
 use super::messages::{parse_reason, parse_resolved};
@@ -60,14 +61,7 @@ impl Client {
                 self.session.push_resolved(resolved);
                 Ok(())
             }
-            frame::DATAGRAM => {
-                // §5.3: a datagram where it is not legal is refused exactly as v1
-                // refuses it — `BLOCKED_BY_POLICY` on the named stream, session
-                // alive — and the carrier check comes first, so a datagram on a
-                // WebSocket always lands here.
-                self.refuse_stream(f.stream, code::BLOCKED_BY_POLICY);
-                Ok(())
-            }
+            frame::DATAGRAM => self.on_datagram(carrier, f.stream, &f.payload),
             frame::CONNECT => Err(Error::protocol("the relay may not open streams")),
             _ => Ok(()), // unknown frame types are ignored by design
         }
@@ -77,6 +71,39 @@ impl Client {
     /// the table. The caller decides between "not here" and "not anywhere".
     fn owner(&self, id: StreamId) -> Option<CarrierId> {
         self.session.stream_carrier(id)
+    }
+
+    /// One datagram for an association. Called when the frame arrived, which is
+    /// when §5.2's loss rule applies: a datagram that does not fit what the host
+    /// has queued is dropped, and no frame is owed to the peer for it.
+    fn on_datagram(&mut self, carrier: CarrierId, id: StreamId, payload: &[u8]) -> Result<()> {
+        // §5.3: the carrier check comes first, and a datagram where the transport
+        // cannot lose one is refused exactly as v1 refuses every datagram:
+        // `BLOCKED_BY_POLICY` on the named stream, session alive. A WebSocket
+        // carrier never offered the datagram capability, so it always lands here.
+        if !self.cfg.datagrams || !self.carrier(carrier)?.datagrams {
+            self.refuse_stream(id, code::BLOCKED_BY_POLICY);
+            return Ok(());
+        }
+        match self.session.stream_kind(id) {
+            Some(Kind::Udp) => {}
+            // A datagram for a byte stream is a peer that cannot keep its own
+            // `CONNECT` apart from its frames: the association is not what it
+            // said it was, so it goes.
+            Some(Kind::Tcp) => {
+                self.refuse_stream(id, code::PROTOCOL_VIOLATION);
+                return Ok(());
+            }
+            None => {
+                self.refuse_stream(id, code::INVALID_STREAM);
+                return Ok(());
+            }
+        }
+        if let Some(s) = self.session.stream_mut(id) {
+            s.push_datagram(payload.to_vec());
+        }
+        self.session.mark_readable(id);
+        Ok(())
     }
 
     fn on_data(

@@ -15,6 +15,7 @@ mod stream;
 mod tests;
 
 pub(crate) use events::Events;
+pub use stream::Kind;
 pub(crate) use stream::Stream;
 
 use std::collections::BTreeMap;
@@ -151,6 +152,11 @@ impl Session {
     /// §8.3: the carrier a live stream is pinned to.
     pub fn stream_carrier(&self, id: StreamId) -> Option<CarrierId> {
         self.streams.get(&id).map(|s| s.carrier)
+    }
+
+    /// §6.5: what a stream carries, once its `CONNECT` has fixed it.
+    pub fn stream_kind(&self, id: StreamId) -> Option<Kind> {
+        self.streams.get(&id).map(|s| s.kind)
     }
 
     pub fn live_on(&self, carrier: CarrierId) -> usize {
