@@ -178,6 +178,40 @@ pub unsafe extern "C" fn waf_open(
     }
 }
 
+/// Opens a stream with the scheduling metadata draft 01 §9 defines: `weight` is
+/// 1..=255, and `parent` is the stream this one waits behind, or 0 for none.
+/// Returns the stream id, or a negative code.
+///
+/// A separate export, so `waf_open` keeps working for every host that already
+/// calls it: the ABI is a contract and this is an addition, not a change.
+///
+/// # Safety
+/// `host_ptr`/`host_len` must describe a readable buffer.
+#[no_mangle]
+pub unsafe extern "C" fn waf_open_ex(
+    handle: u32,
+    host_ptr: *const u8,
+    host_len: usize,
+    port: u16,
+    weight: u8,
+    parent: u32,
+) -> i32 {
+    let host = match std::str::from_utf8(bytes(host_ptr, host_len)) {
+        Ok(h) => h.to_string(),
+        Err(_) => return INVALID,
+    };
+    let opts = ConnectOpts {
+        weight: Some(weight),
+        parent: (parent != 0).then_some(parent),
+        ..ConnectOpts::default()
+    };
+    match with(handle, |c| c.open(&host, port, opts)) {
+        None => INVALID,
+        Some(Err(e)) => map_err(e),
+        Some(Ok(id)) => id as i32,
+    }
+}
+
 /// Writes into a stream, bounded by credit. Returns bytes accepted, 0, or a
 /// negative code.
 ///
