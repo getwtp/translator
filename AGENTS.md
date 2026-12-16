@@ -23,6 +23,10 @@ on every push.
 
 - **Never edit `tests/vectors.json` by hand.** Copy it from `spec/vectors.json` in
   the contract repository, in a commit that names the contract change.
+- `the_vendored_vectors_are_the_pinned_contract` fails when the vendored file no
+  longer matches `VENDORED_SHA256` in `tests/vectors.rs`, which is that file's
+  SHA-256 in the contract repository at the commit the copy was taken from. Bump
+  it in the same commit that re-vendors, never to make a red test green.
 - `the_vendored_vectors_are_the_contract` fails when both copies exist and
   disagree. Do not weaken it; if it is failing, one of the two files is stale.
 
