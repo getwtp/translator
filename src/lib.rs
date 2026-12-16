@@ -3,14 +3,22 @@
 //! A synchronous state machine. The host owns time and I/O; this owns protocol
 //! state. No async runtime, no sockets, no clock inside.
 //!
-//! ```ignore
+//! ```no_run
+//! use wtp::{Client, Config, ConnectOpts};
+//!
+//! # fn main() -> Result<(), wtp::Error> {
 //! let mut c = Client::new(Config::default());
-//! let id = c.open("example.com", 443)?;
+//! let id = c.open("example.com", 443, ConnectOpts::default())?;
 //! c.write(id, b"GET / HTTP/1.1\r\n\r\n")?;
-//! let out: Vec<u8> = c.take_output();          // send these bytes
-//! c.on_bytes(&received)?;                       // frames from the peer
+//! let out: Vec<u8> = c.take_output();           // send these bytes
+//!
+//! let received: &[u8] = &[];                    // whatever the carrier brought
+//! c.on_bytes(received)?;                        // frames from the peer
 //! let mut buf = [0u8; 4096];
 //! let n = c.read(id, &mut buf)?;
+//! # let _ = (out, n);
+//! # Ok(())
+//! # }
 //! ```
 
 #![deny(clippy::all)]

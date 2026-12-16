@@ -5,15 +5,22 @@
 //! No callbacks, no Rust types, no panics across the boundary.
 //!
 //! Host pattern:
-//! ```ignore
-//! let cap = waf_alloc(65536);             // buffer inside WASM
-//! let h = waf_client_new(256, 262144, 8388608, 65536, 0, 0);
-//! waf_on_bytes(h, input_ptr, input_len);
-//! let n = waf_take_output(h, cap, 65536);  // send memory[cap..cap+n]
-//! let count = waf_poll(h, cap, 256);       // ready stream ids, u32 each
-//! let n = waf_take_closed(h, cap, 96);     // 6-byte records: stream, code
-//! let n = waf_take_resolved(h, cap, 512);  // id, status, then address entries
-//! let n = waf_peer_error(h, 0, cap, 512);  // why the connection ended
+//! ```no_run
+//! use wtp::abi::*;
+//!
+//! # unsafe {
+//! let cap = waf_alloc(65536);                 // buffer inside WASM
+//! let h = waf_client_new(256, 262144, 8388608, 65536, std::ptr::null(), 0);
+//! let input = waf_alloc(4096);                // a carrier message arrives
+//! let input_len = 4096;
+//! waf_on_bytes(h, input, input_len);
+//! let n = waf_take_output(h, cap, 65536);     // send memory[cap..cap+n]
+//! let count = waf_poll(h, cap, 256);          // ready stream ids, u32 each
+//! let n = waf_take_closed(h, cap, 96);        // 6-byte records: stream, code
+//! let n = waf_take_resolved(h, cap, 512);     // id, status, then addresses
+//! let n = waf_peer_error(h, 0, cap, 512);     // why the connection ended
+//! # let _ = (n, count);
+//! # }
 //! ```
 //!
 //! Each of the three is taken separately and leftovers stay queued, so a host
@@ -179,11 +186,18 @@ pub unsafe extern "C" fn waf_write(handle: u32, stream: u32, ptr: *const u8, len
 /// Reads from a stream. Returns bytes read, 0 at end of stream, or a negative
 /// code (`-11` means wait).
 ///
+/// A zero-length read asks for nothing and answers `0` without touching the
+/// stream: it must not be what consumes the end of stream, or the host whose
+/// buffer was zero is the one that never learns the peer closed.
+///
 /// # Safety
 /// `ptr`/`len` must describe a writable buffer.
 #[no_mangle]
 pub unsafe extern "C" fn waf_read(handle: u32, stream: u32, ptr: *mut u8, len: usize) -> i32 {
     let out = bytes_mut(ptr, len);
+    if out.is_empty() {
+        return with(handle, |_| 0).unwrap_or(INVALID);
+    }
     match with(handle, |c| c.read(stream, out)) {
         None => INVALID,
         Some(Err(e)) => map_err(e),
@@ -524,6 +538,185 @@ mod tests {
         assert_eq!(buf[7], 4, "address length");
         assert_eq!(&buf[8..12], &[93, 184, 216, 34]);
         assert_eq!(waf_resolved_pending(handle), 0, "taken once, not twice");
+        waf_client_free(handle);
+    }
+
+    #[test]
+    fn every_export_refuses_an_unknown_handle() {
+        let unknown = 0xdead_beef;
+        let mut buf = [0u8; 64];
+        unsafe {
+            assert_eq!(waf_on_bytes(unknown, buf.as_ptr(), 0), INVALID);
+            assert_eq!(waf_open(unknown, buf.as_ptr(), 0, 80), INVALID);
+            assert_eq!(waf_write(unknown, 1, buf.as_ptr(), 0), INVALID);
+            assert_eq!(waf_read(unknown, 1, buf.as_mut_ptr(), buf.len()), INVALID);
+            assert_eq!(waf_fin(unknown, 1), INVALID);
+            assert_eq!(waf_reset(unknown, 1, 0), INVALID);
+            assert_eq!(waf_resolve(unknown, buf.as_ptr(), 0), INVALID);
+            assert_eq!(
+                waf_take_output(unknown, buf.as_mut_ptr(), buf.len()),
+                INVALID
+            );
+            assert_eq!(waf_poll(unknown, buf.as_mut_ptr(), buf.len()), INVALID);
+            assert_eq!(
+                waf_take_closed(unknown, buf.as_mut_ptr(), buf.len()),
+                INVALID
+            );
+            assert_eq!(
+                waf_take_resolved(unknown, buf.as_mut_ptr(), buf.len()),
+                INVALID
+            );
+            assert_eq!(
+                waf_peer_error(unknown, 0, buf.as_mut_ptr(), buf.len()),
+                INVALID
+            );
+        }
+        assert_eq!(waf_ready(unknown), INVALID);
+        assert_eq!(waf_readable_pending(unknown), INVALID);
+        assert_eq!(waf_closed_pending(unknown), INVALID);
+        assert_eq!(waf_resolved_pending(unknown), INVALID);
+        assert_eq!(waf_resolved_len(unknown), INVALID);
+        // No connection, no error: 0 is "nothing to report", not a valid code.
+        assert_eq!(waf_last_error(unknown), 0);
+        // Freeing a handle that never existed is a no-op, not a panic.
+        waf_client_free(unknown);
+    }
+
+    #[test]
+    fn null_and_empty_buffers_are_answered_not_dereferenced() {
+        let handle = new_client();
+        unsafe {
+            assert_eq!(
+                waf_on_bytes(handle, std::ptr::null(), 0),
+                0,
+                "no bytes to feed"
+            );
+            assert_eq!(waf_take_output(handle, std::ptr::null_mut(), 0), 0);
+            assert_eq!(waf_poll(handle, std::ptr::null_mut(), 0), 0);
+            assert_eq!(waf_take_closed(handle, std::ptr::null_mut(), 0), 0);
+            assert_eq!(waf_take_resolved(handle, std::ptr::null_mut(), 0), 0);
+        }
+
+        let id = open(handle);
+        feed(handle, &data(id as u32, b"abc"));
+        let mut msg = Vec::new();
+        frame::put_frame(&mut msg, frame::FIN, 0, id as u32, &[]);
+        feed(handle, &msg);
+
+        // A zero-length read asks for nothing. It must not consume the end of
+        // stream, or a host whose buffer was zero is the one that loses the
+        // news that the peer closed.
+        unsafe {
+            assert_eq!(waf_read(handle, id as u32, std::ptr::null_mut(), 0), 0);
+        }
+        let mut ids = [0u8; 8];
+        assert_eq!(
+            unsafe { waf_poll(handle, ids.as_mut_ptr(), ids.len()) },
+            1,
+            "the bytes and the end of stream are both still to be read"
+        );
+        let mut got = [0u8; 3];
+        assert_eq!(
+            unsafe { waf_read(handle, id as u32, got.as_mut_ptr(), got.len()) },
+            3
+        );
+        assert_eq!(&got, b"abc");
+        // Drained, but the peer's end of stream has not been read yet: the
+        // host has to be told to come back, or it never sees the close.
+        assert_eq!(
+            unsafe { waf_poll(handle, ids.as_mut_ptr(), ids.len()) },
+            1,
+            "the end of stream is still to be read"
+        );
+        assert_eq!(
+            unsafe { waf_read(handle, id as u32, got.as_mut_ptr(), got.len()) },
+            0,
+            "and reading it is the answer"
+        );
+        assert_eq!(
+            unsafe { waf_poll(handle, ids.as_mut_ptr(), ids.len()) },
+            0,
+            "with the end read, the stream is no longer ready"
+        );
+        waf_client_free(handle);
+    }
+
+    #[test]
+    fn a_host_drives_a_stream_end_to_end_through_the_exports() {
+        let handle = new_client();
+        assert_eq!(waf_ready(handle), 1, "the handshake is done");
+        let mut opening = [0u8; 128];
+        unsafe { waf_take_output(handle, opening.as_mut_ptr(), opening.len()) };
+
+        let id = open(handle);
+        assert!(id > 0);
+        // The CONNECT goes out first, and the host ships it like anything else.
+        let mut out = [0u8; 128];
+        let n = unsafe { waf_take_output(handle, out.as_mut_ptr(), out.len()) } as usize;
+        let (f, _) = frame::parse_frame(&out[..n], 1 << 16)
+            .unwrap()
+            .expect("a whole frame");
+        assert_eq!(f.kind, frame::CONNECT);
+        assert_eq!(f.stream, id as u32);
+
+        assert_eq!(
+            unsafe { waf_write(handle, id as u32, b"GET /".as_ptr(), 5) },
+            5
+        );
+
+        // The host ships what the client queued, and it is our DATA frame.
+        let n = unsafe { waf_take_output(handle, out.as_mut_ptr(), out.len()) } as usize;
+        assert!(n > 0);
+        let (f, used) = frame::parse_frame(&out[..n], 1 << 16)
+            .unwrap()
+            .expect("a whole frame");
+        assert_eq!(f.kind, frame::DATA);
+        assert_eq!(f.stream, id as u32);
+        assert_eq!(f.payload, b"GET /");
+        assert_eq!(used, n, "the host was handed whole frames");
+
+        feed(handle, &data(id as u32, b"HTTP/1.1 200 OK"));
+
+        let mut ids = [0u8; 4];
+        assert_eq!(
+            unsafe { waf_poll(handle, ids.as_mut_ptr(), ids.len()) },
+            1,
+            "one stream is ready"
+        );
+        assert_eq!(
+            u32::from_le_bytes([ids[0], ids[1], ids[2], ids[3]]),
+            id as u32
+        );
+
+        let mut body = [0u8; 16];
+        let n = unsafe { waf_read(handle, id as u32, body.as_mut_ptr(), body.len()) } as usize;
+        assert_eq!(&body[..n], b"HTTP/1.1 200 OK");
+
+        // A read of a drained stream is "wait", not an error and not an end.
+        assert_eq!(
+            unsafe { waf_read(handle, id as u32, body.as_mut_ptr(), body.len()) },
+            WOULD_BLOCK
+        );
+
+        assert_eq!(waf_fin(handle, id as u32), 0);
+        assert_eq!(waf_closed_pending(handle), 0, "our own FIN is not a close");
+        assert_eq!(waf_reset(handle, id as u32, code::INTERNAL as u32), 0);
+        assert_eq!(
+            waf_reset(handle, id as u32, code::INTERNAL as u32),
+            -(code::INTERNAL as i32),
+            "a second reset reports the code the stream ended with"
+        );
+        waf_client_free(handle);
+    }
+
+    #[test]
+    fn a_host_string_that_is_not_utf8_is_a_bad_argument() {
+        let handle = new_client();
+        let bad = [0xff, 0xfe];
+        unsafe {
+            assert_eq!(waf_open(handle, bad.as_ptr(), bad.len(), 80), INVALID);
+            assert_eq!(waf_resolve(handle, bad.as_ptr(), bad.len()), INVALID);
+        }
         waf_client_free(handle);
     }
 
