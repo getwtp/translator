@@ -44,21 +44,35 @@ fn client() -> Client {
         init_stream_window: 16,
         init_session_window: 64,
         max_frame: 32,
-        token: Vec::new(),
+        ..Config::default()
     });
     c.on_bytes(&hello(3, 16, 64, 32)).unwrap();
     c.take_output();
     c
 }
 
+fn ledger(c: &Client) -> (u32, u32) {
+    c.carriers[&c.primary].windows.ledger()
+}
+
+fn peer_max_streams(c: &Client) -> u32 {
+    c.carriers[&c.primary].max_streams(c.cfg.max_streams)
+}
+
 fn check(c: &Client, step: &str) {
-    let buffered: u32 = c.streams.values().map(|s| s.recv_ledger().2 as u32).sum();
+    let buffered: u32 = c
+        .session
+        .streams
+        .values()
+        .map(|s| s.recv_ledger().2 as u32)
+        .sum();
+    let (window, consumed) = ledger(c);
     assert_eq!(
-        c.session_recv_window + c.session_recv_consumed + buffered,
+        window + consumed + buffered,
         c.cfg.init_session_window,
-        "{step}: the session ledger must balance"
+        "{step}: the carrier ledger must balance"
     );
-    for (id, s) in c.streams.iter() {
+    for (id, s) in c.session.streams.iter() {
         let (credit, released, held) = s.recv_ledger();
         assert_eq!(
             credit + released + held as u32,
@@ -71,7 +85,7 @@ fn check(c: &Client, step: &str) {
         );
     }
     assert!(
-        c.streams.len() as u32 <= c.peer_max_streams,
+        c.session.streams.len() as u32 <= peer_max_streams(c),
         "{step}: more streams than the peer allowed"
     );
 }
@@ -135,7 +149,12 @@ fn peer_reset(id: u32) -> Vec<u8> {
 fn feed(c: &mut Client, msg: &[u8]) -> crate::Result<()> {
     let r = c.on_bytes(msg);
     if r.is_err() {
-        c.inbuf.clear();
+        let primary = c.primary;
+        c.carriers
+            .get_mut(&primary)
+            .expect("primary carrier")
+            .inbuf
+            .clear();
     }
     r
 }
@@ -152,11 +171,11 @@ fn the_recv_ledger_balances_through_every_path() {
 
     for step in 0..20_000 {
         let tag = format!("step {step}");
-        let live: Vec<u32> = c.streams.keys().copied().collect();
+        let live: Vec<u32> = c.session.streams.keys().copied().collect();
 
         match rng.below(16) {
             0..=1 => {
-                let free = (c.streams.len() as u32) < c.peer_max_streams;
+                let free = (c.session.streams.len() as u32) < peer_max_streams(&c);
                 let r = c.open("example.com", 443, ConnectOpts::default());
                 if c.connection_error().is_none() && !drained {
                     // A slot that was released must be usable again at once; a
@@ -205,7 +224,7 @@ fn the_recv_ledger_balances_through_every_path() {
                 // stream fault. It must be discarded with its credit returned —
                 // and it must never turn into a connection fault, which is what
                 // the old `INVALID_STREAM` from the unknown-stream path was.
-                let ended: Vec<u32> = c.finished.keys().copied().collect();
+                let ended: Vec<u32> = c.session.finished.keys().copied().collect();
                 if let Some(id) = pick(&mut rng, &ended) {
                     let msg = if rng.below(3) == 0 {
                         peer_fin(id)
@@ -235,7 +254,7 @@ fn the_recv_ledger_balances_through_every_path() {
         // that has been told to go away and carries implicit resets.
         if !drained && rng.below(4_000) == 0 {
             drained = true;
-            let last = rng.below((c.next_stream as usize).max(1));
+            let last = rng.below((c.session.next_stream as usize).max(1));
             let mut payload = Vec::new();
             frame::put_varint(&mut payload, last as u32);
             frame::put_u16(&mut payload, code::THROTTLED);
@@ -262,7 +281,7 @@ fn narrow_client() -> Client {
         init_stream_window: 64,
         init_session_window: 128,
         max_frame: 64,
-        token: Vec::new(),
+        ..Config::default()
     });
     c.on_bytes(&hello(3, 64, 128, 64)).unwrap();
     c.take_output();
@@ -270,7 +289,7 @@ fn narrow_client() -> Client {
 }
 
 fn held(c: &Client, id: u32) -> usize {
-    c.streams[&id].recv_ledger().2
+    c.session.streams[&id].recv_ledger().2
 }
 
 #[test]

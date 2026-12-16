@@ -1,58 +1,11 @@
+//! The payloads this half writes and reads. The wire codecs live in
+//! [`crate::wire`]; this is the session's use of them.
+
 use crate::frame;
-use crate::wire::caps::Encoding;
-use crate::wire::{connect, hello};
+use crate::wire::connect;
 use crate::{Error, Result};
 
-use super::{Config, ConnectOpts, Resolved};
-
-/// Payload of a `HELLO` frame. The client sends the highest version it speaks;
-/// the relay answers with the version it chose.
-///
-/// A v1 client writes v1 caps: §3.4 of draft 02 makes that the encoding of
-/// every version-offering `HELLO`, so a v1 peer parses it unchanged.
-pub fn hello_payload(cfg: &Config) -> Vec<u8> {
-    let h = hello::Hello {
-        version: crate::VERSION,
-        session: Vec::new(),
-        // §4.1 bounds the credential at 256 bytes. A longer one is cut here
-        // rather than wrapped into a length byte that disagrees with the bytes
-        // behind it.
-        token: cfg.token.iter().take(MAX_TOKEN).copied().collect(),
-        max_streams: cfg.max_streams,
-        init_stream_window: cfg.init_stream_window,
-        init_session_window: cfg.init_session_window,
-        max_frame: cfg.max_frame,
-        max_datagram: 0, // reserved in v1
-        caps: Vec::new(),
-    };
-    // Every field above is inside the encoder's limits by construction: no
-    // session token, at most MAX_TOKEN bytes of credential, version 1 with no
-    // datagrams, and no capabilities.
-    hello::encode(&h, Encoding::V1).unwrap_or_default()
-}
-
-/// §4.1: the longest auth token a `HELLO` may carry.
-const MAX_TOKEN: usize = 256;
-
-#[derive(Debug, Clone, Copy)]
-pub struct PeerHello {
-    pub version: u16,
-    pub max_streams: u32,
-    pub init_stream_window: u32,
-    pub session_window: u32,
-    pub max_frame: u32,
-}
-
-pub fn parse_hello(payload: &[u8]) -> Result<PeerHello> {
-    let h = hello::decode(payload, Encoding::V1)?;
-    Ok(PeerHello {
-        version: h.version,
-        max_streams: h.max_streams,
-        init_stream_window: h.init_stream_window,
-        session_window: h.init_session_window,
-        max_frame: h.max_frame,
-    })
-}
+use super::{ConnectOpts, Resolved};
 
 /// `CONNECT` payload: proto, port, host, then TLV options.
 ///

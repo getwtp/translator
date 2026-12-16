@@ -218,7 +218,13 @@ fn hello_vector_matches_the_encoder() {
     let v = load();
     let want = &v["hello"];
 
-    let mut c = Client::new(Config::default());
+    // The v1 offer, from a v1-only client: `hello` pins draft 01 §4.1's fields,
+    // and a client that offers version 2 writes a different frame on purpose
+    // (`the_offer_is_the_pinned_downgrade_vector` below pins that one).
+    let mut c = Client::new(Config {
+        version: 1,
+        ..Config::default()
+    });
     let sent = frames_of(&c.take_output());
     assert_eq!(sent.len(), 1, "the preface and nothing else");
     let (kind, flags, stream, payload) = &sent[0];
@@ -261,6 +267,31 @@ fn hello_vector_matches_the_encoder() {
     assert_eq!(caps, 0, "no capabilities in v1");
     o += used;
     assert_eq!(o, payload.len(), "no bytes the vectors do not describe");
+}
+
+#[test]
+fn the_offer_is_the_pinned_downgrade_vector() {
+    // `caps-v1-downgrade` is what the contract says a v2 client's offer looks
+    // like: version 2, the v2 datagram default, and a *v1-encoded* caps list, so
+    // a v1 relay parses it and answers version 1 (§3.4, §12). Byte-for-byte,
+    // because a client that drifts here breaks the only graceful downgrade the
+    // protocol has.
+    let v = load();
+    let want = &v["v2"]["hello"][1];
+    assert_eq!(want["name"], "caps-v1-downgrade");
+
+    let mut c = Client::new(Config::default());
+    let sent = frames_of(&c.take_output());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, frame::HELLO);
+
+    let mut whole = Vec::new();
+    frame::put_frame(&mut whole, frame::HELLO, 0, 0, &sent[0].3);
+    assert_eq!(
+        whole,
+        hex(want["hex"].as_str().unwrap()),
+        "the offer must be the vector, frame for frame"
+    );
 }
 
 #[test]

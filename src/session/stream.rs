@@ -1,8 +1,12 @@
+use crate::carrier::CarrierId;
 use crate::{code, Error, Result};
 
-/// One stream's state: credit in both directions, bytes waiting to go out, and
-/// bytes that arrived but have not been read yet.
+/// One stream's state: credit in both directions, bytes waiting to go out, bytes
+/// that arrived but have not been read yet, and the carrier it is pinned to.
 pub struct Stream {
+    /// §8.3: a stream is pinned for life to the carrier its `CONNECT` went out
+    /// on. Only resumption moves it, and that is not implemented yet.
+    pub carrier: CarrierId,
     send_window: i64,
     pending: Vec<u8>,
     rx: Vec<u8>,
@@ -15,11 +19,16 @@ pub struct Stream {
     /// Set once a read has answered `Ok(0)`: the end of the stream has been
     /// handed to the application, so the stream stops being readable.
     pub eof_seen: bool,
+    /// §7.2: bytes put on a carrier, in order. What a `RESUME` would report.
+    pub sent_offset: u32,
+    /// §7.2: bytes received in order, which is where the peer must resume from.
+    pub recv_offset: u32,
 }
 
 impl Stream {
-    pub fn new(peer_init_window: u32, our_recv_window: u32) -> Self {
+    pub fn new(carrier: CarrierId, peer_init_window: u32, our_recv_window: u32) -> Self {
         Self {
+            carrier,
             send_window: peer_init_window as i64,
             pending: Vec::new(),
             rx: Vec::new(),
@@ -28,6 +37,8 @@ impl Stream {
             fin_sent: false,
             fin_recv: false,
             eof_seen: false,
+            sent_offset: 0,
+            recv_offset: 0,
         }
     }
 
@@ -54,7 +65,8 @@ impl Stream {
     }
 
     /// Throws away received bytes that will never be read, returning how many.
-    /// The caller hands the same count back to the session window.
+    /// The caller hands the same count back to the carrier's ledger, because
+    /// that is where they were charged on arrival.
     pub fn discard(&mut self) -> usize {
         let n = self.rx.len();
         self.rx.clear();
@@ -66,8 +78,8 @@ impl Stream {
     }
 
     /// How many bytes we may still hand to the peer, limited by both windows.
-    pub fn credit(&self, session_window: i64) -> usize {
-        self.send_window.min(session_window).max(0) as usize
+    pub fn credit(&self, carrier_window: i64) -> usize {
+        self.send_window.min(carrier_window).max(0) as usize
     }
 
     pub fn charge(&mut self, n: usize) {
@@ -95,7 +107,9 @@ impl Stream {
             return None;
         }
         let take = self.pending.len().min(max);
-        Some(self.pending.drain(..take).collect())
+        let chunk: Vec<u8> = self.pending.drain(..take).collect();
+        self.sent_offset += chunk.len() as u32;
+        Some(chunk)
     }
 
     /// Accepts bytes from the peer, enforcing the window we granted.
@@ -107,6 +121,7 @@ impl Stream {
             return Err(Error::new(code::FLOW_CONTROL_ERROR, "peer exceeded window"));
         }
         self.recv_window -= payload.len() as u32;
+        self.recv_offset += payload.len() as u32;
         self.rx.extend_from_slice(payload);
         if fin {
             self.fin_recv = true;

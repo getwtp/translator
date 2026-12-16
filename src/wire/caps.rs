@@ -36,6 +36,18 @@ pub const KNOWN: &[u8] = &[
 /// §3.2: flags bit 0. Bits 1..7 are reserved, zero on send and ignored here.
 pub const REQUIRED: u8 = 0x01;
 
+/// §3.5.1: the carrier values this draft defines. `TCP` is reserved and unbuilt,
+/// so it is never advertised and always ignored when received.
+pub const CARRIER_WS: u8 = 1;
+pub const CARRIER_TCP: u8 = 2;
+pub const CARRIER_WEBTRANSPORT: u8 = 3;
+pub const CARRIER_WEBTRANSPORT_DATAGRAM: u8 = 4;
+
+/// §3.5's `scope` column: the capabilities that describe one carrier rather than
+/// the session. Every other known id is session-scoped and must carry the same
+/// value on every carrier of a session.
+pub const CARRIER_SCOPED: &[u8] = &[DATAGRAM_RELIABILITY];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
     V1,

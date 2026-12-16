@@ -110,6 +110,10 @@ pub unsafe extern "C" fn waf_client_new(
         init_session_window: init_session_window.max(1),
         max_frame: max_frame.max(1024),
         token: bytes(token_ptr, token_len).to_vec(),
+        // The newest version this build speaks. The relay answers with the one
+        // it supports, and a v1 answer makes this an ordinary v1 client.
+        version: crate::VERSION_MAX,
+        max_datagram: crate::wire::MAX_DATAGRAM_V2,
     };
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut clients) = CLIENTS.lock() {
