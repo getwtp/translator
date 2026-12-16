@@ -432,9 +432,21 @@ impl Client {
     }
 
     pub fn resolve(&mut self, host: &str) -> Result<u32> {
+        // Same two refusals `open()` makes, for the same reason: §4.1 lets
+        // nothing but HELLO go out before the handshake, and a connection the
+        // peer has ended takes no new requests. Both are answered at the call,
+        // not by a relay that drops the carrier without a word.
+        if let Some(c) = self.conn_error {
+            return Err(Error::new(c, "connection closed"));
+        }
+        if !self.hello_recv {
+            return Err(Error::protocol("RESOLVE before HELLO"));
+        }
         let id = self.next_resolve;
-        self.next_resolve += 1;
+        // Encoded before the id is handed out, so a name the encoder refuses
+        // does not spend a request id on a RESOLVE that was never sent.
         let payload = messages::resolve_payload(id, host)?;
+        self.next_resolve += 1;
         frame::put_frame(&mut self.out, frame::RESOLVE, 0, 0, &payload);
         Ok(id)
     }

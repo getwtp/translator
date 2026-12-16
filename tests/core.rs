@@ -331,6 +331,49 @@ fn resolve_round_trip() {
 }
 
 #[test]
+fn resolve_before_hello_is_refused() {
+    // §4.1: until HELLO has been received and accepted, no other frame may be
+    // sent. A host that resolves a name at setup must be told here rather than
+    // by a relay that silently drops the connection.
+    let mut c = client();
+    let opening = frames(&c.take_output());
+    assert_eq!(opening.len(), 1, "the preface and HELLO, and nothing else");
+    let err = c.resolve("example.com").unwrap_err();
+    assert_eq!(err.message, "RESOLVE before HELLO");
+    assert!(
+        c.take_output().is_empty(),
+        "no frame may go out before the handshake is done"
+    );
+
+    // A refused call spends no request id: the first resolve after the
+    // handshake still answers 1.
+    let mut c = ready(4096, 65536);
+    let mut payload = Vec::new();
+    frame::put_u16(&mut payload, code::UNAUTHORIZED);
+    payload.push(0);
+    let mut msg = Vec::new();
+    frame::put_frame(&mut msg, frame::ERROR, 0, 0, &payload);
+    c.on_bytes(&msg).unwrap();
+    c.take_output();
+    assert_eq!(
+        c.resolve("example.com").unwrap_err().code,
+        code::UNAUTHORIZED
+    );
+    assert!(
+        c.take_output().is_empty(),
+        "a dead connection emits nothing"
+    );
+}
+
+#[test]
+fn a_refused_resolve_spends_no_request_id() {
+    let mut c = client();
+    assert!(c.resolve("example.com").is_err());
+    let mut c = ready(4096, 65536);
+    assert_eq!(c.resolve("example.com").unwrap(), 1);
+}
+
+#[test]
 fn bad_preface_is_rejected() {
     let mut c = client();
     let err = c.on_bytes(b"NOPE/9\r\n").unwrap_err();
