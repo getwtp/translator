@@ -1,0 +1,157 @@
+//! Attaching, feeding and draining a carrier that is not the primary one.
+//!
+//! A v1 host never needs any of this: one connection is one session. A v2 host
+//! attaches a second carrier to the same session, presents the token the last
+//! `HELLO` response issued, and keeps every frame on the carrier its stream is
+//! pinned to (draft 02 §8.2–§8.4).
+
+use crate::carrier::{Carrier, CarrierId, Life};
+use crate::frame;
+use crate::{Client, Error, Result};
+
+use super::handshake;
+
+impl Client {
+    /// Attaches another carrier to this session and returns its id. The host
+    /// feeds it with [`Client::on_carrier_bytes`] and sends what
+    /// [`Client::take_carrier_output`] returns.
+    ///
+    /// Only a version-2 session with a token chain can hold one: §2.3 forbids
+    /// attaching a second carrier to a version-1 connection, and §8.4 makes the
+    /// token single-use, so there has to be one to present.
+    pub fn attach(&mut self) -> Result<CarrierId> {
+        if let Some(c) = self.session.error() {
+            return Err(Error::new(c.code, "session ended"));
+        }
+        match self.session.version() {
+            Some(crate::wire::VERSION_V2) => {}
+            Some(_) => return Err(Error::protocol("version 1 is one carrier")),
+            None => return Err(Error::protocol("attach before HELLO")),
+        }
+        if self.session.next_token_is_empty() {
+            // A local condition, not a peer's refusal: there is no token yet, and
+            // code 0 is what this crate uses for that (AGENTS.md rule 3).
+            return Err(Error::new(0, "no session token to attach with"));
+        }
+
+        let hello = handshake::offer(&self.cfg, &mut self.session);
+        let mut carrier = Carrier::new(self.cfg.init_session_window);
+        carrier.preface();
+        carrier.queue(frame::HELLO, 0, 0, &hello);
+        carrier.hello_sent = true;
+        let id = self.next_carrier;
+        self.next_carrier += 1;
+        self.carriers.insert(id, carrier);
+        Ok(id)
+    }
+
+    /// True once this carrier has exchanged its `HELLO`: `open_on` needs it.
+    pub fn carrier_ready(&self, carrier: CarrierId) -> bool {
+        self.carriers
+            .get(&carrier)
+            .map(|c| c.hello_sent && c.hello_recv)
+            .unwrap_or(false)
+    }
+
+    /// The version this carrier settled, which is the session's for every carrier
+    /// that joined (§8.2).
+    pub fn carrier_version(&self, carrier: CarrierId) -> Option<u16> {
+        self.carriers.get(&carrier).and_then(|c| c.version)
+    }
+
+    /// Takes everything queued for one carrier.
+    pub fn take_carrier_output(&mut self, carrier: CarrierId) -> Vec<u8> {
+        match self.carriers.get_mut(&carrier) {
+            Some(c) => std::mem::take(&mut c.out),
+            None => Vec::new(),
+        }
+    }
+
+    /// Frames queued for one carrier, so a host can size the buffer it hands to
+    /// [`Client::drain_carrier_output`].
+    pub fn carrier_output_len(&self, carrier: CarrierId) -> usize {
+        self.carriers
+            .get(&carrier)
+            .map(|c| c.out.len())
+            .unwrap_or(0)
+    }
+
+    /// Copies queued frames into `dst` for one carrier, stopping at a frame
+    /// boundary: half a frame is not a frame (§2).
+    pub fn drain_carrier_output(&mut self, carrier: CarrierId, dst: &mut [u8]) -> usize {
+        let Some(c) = self.carriers.get_mut(&carrier) else {
+            return 0;
+        };
+        let mut from = 0;
+        if c.out.starts_with(frame::PREFACE) {
+            // The preface is not a frame, but it is one unit: half of it is not
+            // a preface either.
+            if dst.len() < frame::PREFACE.len() {
+                return 0;
+            }
+            dst[..frame::PREFACE.len()].copy_from_slice(frame::PREFACE);
+            from = frame::PREFACE.len();
+        }
+        let mut written = from;
+        while from < c.out.len() {
+            let Ok(Some((_, used))) = frame::parse_frame(&c.out[from..], usize::MAX) else {
+                break;
+            };
+            if written + used > dst.len() {
+                break;
+            }
+            dst[written..written + used].copy_from_slice(&c.out[from..from + used]);
+            written += used;
+            from += used;
+        }
+        c.out.drain(..from);
+        written
+    }
+
+    /// What this carrier's `HELLO` said the peer accepts, once it arrived.
+    pub fn carrier_max_datagram(&self, carrier: CarrierId) -> u16 {
+        self.carriers
+            .get(&carrier)
+            .and_then(|c| c.peer.as_ref())
+            .map(|p| p.max_datagram)
+            .unwrap_or(0)
+    }
+
+    /// True when the carrier is still serving streams: open, or draining but not
+    /// closed (§8.6).
+    pub fn carrier_alive(&self, carrier: CarrierId) -> bool {
+        self.carriers
+            .get(&carrier)
+            .map(|c| c.life != Life::Closed)
+            .unwrap_or(false)
+    }
+
+    /// The host's transport for this carrier is gone. Nothing more is sent or
+    /// accepted there; the session continues on its other carriers, and ends when
+    /// this was the last one.
+    pub fn close_carrier(&mut self, carrier: CarrierId) {
+        if let Some(c) = self.carriers.get_mut(&carrier) {
+            c.close();
+            c.out.clear();
+        }
+    }
+
+    /// Queues a `PING` on one carrier and answers nothing else with it. The
+    /// payload is eight opaque bytes the peer echoes in `PONG` (§4.6).
+    pub fn ping(&mut self, carrier: CarrierId) -> Result<()> {
+        let Some(c) = self.carriers.get_mut(&carrier) else {
+            return Err(Error::protocol("no such carrier"));
+        };
+        let probe = c.ping.probe();
+        c.queue(frame::PING, 0, 0, &probe);
+        Ok(())
+    }
+
+    /// Whether a probe is still unanswered on this carrier.
+    pub fn ping_outstanding(&self, carrier: CarrierId) -> bool {
+        self.carriers
+            .get(&carrier)
+            .map(|c| c.ping.outstanding())
+            .unwrap_or(false)
+    }
+}

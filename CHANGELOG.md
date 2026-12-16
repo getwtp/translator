@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+The session/carrier split of draft 02 §8, and version negotiation in `HELLO`
+(§2). No frame, field, vector, capability value or `waf_*` export changed: every
+v1 suite passes without an edit to its behaviour, and a v2 client that meets a v1
+relay is a v1 client on the wire.
+
+### Added
+
+- **`attach`, `open_on`, `on_carrier_bytes`, `take_carrier_output`**, with
+  `carrier_ready`, `carrier_version`, `carrier_max_datagram`, `carrier_alive` and
+  `close_carrier`: a session can hold several carriers, a stream is pinned to the
+  carrier its `CONNECT` went out on, and each carrier's output is taken
+  separately. `ping`/`ping_outstanding` give a carrier its own probe state.
+- **`Config::version`** (default 2, `1` for a v1-only client) and
+  **`Config::max_datagram`**. The offer is byte-identical to the pinned
+  `caps-v1-downgrade` vector: version 2, v1-encoded caps, `carrier = 1` and
+  `priority = 1`.
+- **`selected_version`**: what the negotiation settled, once the relay answered.
+
+### Changed
+
+- **`src/session/`** now owns the identity, the single-use token chain, the
+  session-wide stream id space, the stream table, the ended-stream table and the
+  host's queues; **`src/carrier/`** owns one connection's `HELLO`, negotiated
+  version, window ledgers, ping state and lifetime. `src/client/` is the façade
+  over both, and `src/client/stream.rs` moved to `src/session/stream.rs`.
+- **`WINDOW`, `GOAWAY` and `ERROR` are carrier-scoped.** A stream-scoped frame on
+  a carrier its stream is not pinned to is refused with `PROTOCOL_VIOLATION` and
+  the session survives; a session ends with its last carrier (§8.3, §8.6). With
+  one carrier — what every v1 host has — nothing observable changed.
+- **`HELLO` answers are decoded in the encoding their own version field
+  implies** (§3.4), an unknown capability with `required` set ends the handshake
+  with `ERROR`/`NO_COMMON_CAPABILITY` naming the id (§3.3), and a session-scoped
+  capability that changes between carriers keeps that carrier out (§3.5).
+
 ## 1.4.0 — 2026-12-16
 
 A minor release because the crate gained a codec, not because the wire moved: every

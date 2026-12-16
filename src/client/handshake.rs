@@ -1,0 +1,170 @@
+//! `HELLO` on one carrier: the offer, the version it settles, the capabilities
+//! each side may rely on, and the token the next carrier attaches with.
+//!
+//! Draft 02 §2.2 keeps version selection entirely in `HELLO`, and §3.4 keys the
+//! caps *encoding* on the version that settled: a version-offering `HELLO` is
+//! always v1-encoded, so no v1 peer ever parses the v2 encoding. A client that
+//! finds itself on version 1 is then an ordinary v1 client and sends nothing
+//! that exists only in v2 (§2.3).
+
+use crate::frame;
+use crate::session::Session;
+use crate::wire::caps::{self, Cap, Encoding};
+use crate::wire::hello;
+use crate::wire::VERSION_V2;
+use crate::{code, Client, Config, Error, PeerError, Result, VERSION};
+
+use crate::carrier::{CarrierId, Peer};
+
+/// The carriers this half will attach or serve (§3.5.1). One WebSocket carrier
+/// exists today; `webtransport` (values 3 and 4) joins this list when it lands.
+fn client_caps() -> Vec<Cap> {
+    vec![
+        Cap::new(caps::CARRIER, false, &[caps::CARRIER_WS]),
+        // §3.5.2: weights are declared advisory by `0` and honoured by `1`. The
+        // client sets weights on `CONNECT` either way; the relay is the side that
+        // schedules by them, and this is the offer the pinned
+        // `caps-v1-downgrade` vector describes.
+        Cap::new(caps::PRIORITY, false, &[1]),
+    ]
+}
+
+/// The `HELLO` this half sends on one carrier.
+///
+/// A first carrier offers the version in [`Config::version`] and says nothing
+/// about a session; a later one presents the single-use token the last `HELLO`
+/// response issued and, because the session already knows it is v2, writes the
+/// version-2 caps encoding (§3.4, §8.4).
+pub(crate) fn offer(cfg: &Config, session: &mut Session) -> Vec<u8> {
+    let settled_v2 = session.version() == Some(VERSION_V2);
+    let h = hello::Hello {
+        version: cfg.version,
+        session: session.take_token(),
+        // §4.1 bounds the credential at 256 bytes, and the session cuts it there
+        // rather than wrapping it into a length byte that disagrees with the
+        // bytes behind it.
+        token: session.token().to_vec(),
+        max_streams: cfg.max_streams,
+        init_stream_window: cfg.init_stream_window,
+        init_session_window: cfg.init_session_window,
+        max_frame: cfg.max_frame,
+        // draft 01 §4.1: reserved and zero in v1.
+        max_datagram: if cfg.version >= VERSION_V2 {
+            cfg.max_datagram
+        } else {
+            0
+        },
+        // A v1-only client advertises nothing: draft 01's `HELLO` round-trip
+        // vector carries an empty list, and a v2 client's offer is the pinned
+        // `caps-v1-downgrade` one.
+        caps: if cfg.version >= VERSION_V2 {
+            client_caps()
+        } else {
+            Vec::new()
+        },
+    };
+    let encoding = if settled_v2 {
+        Encoding::V2
+    } else {
+        Encoding::V1
+    };
+    // Every field above is inside the encoder's limits by construction: the token
+    // is cut to 256, the caps values are one byte each, and a version below 2
+    // sends no datagrams.
+    hello::encode(&h, encoding).unwrap_or_default()
+}
+
+impl Client {
+    /// The peer's `HELLO` on one carrier: settle the version, check what has to
+    /// be understood, and adopt this carrier's limits.
+    pub(crate) fn on_hello(&mut self, cid: CarrierId, payload: &[u8]) -> Result<()> {
+        if self.carrier(cid)?.hello_recv {
+            // §8.2: a carrier has one HELLO. A second one would silently re-base
+            // limits the streams already bound to it were sized from.
+            return Err(Error::protocol("second HELLO on one carrier"));
+        }
+
+        // §3.4: the encoding follows the version the frame settles, and the
+        // version field is the first two bytes, so it is read before the caps
+        // list is parsed either way.
+        let mut o = 0usize;
+        let version = frame::get_u16(payload, &mut o)?;
+        let encoding = if version >= VERSION_V2 {
+            Encoding::V2
+        } else {
+            Encoding::V1
+        };
+        let peer = hello::decode(payload, encoding)?;
+
+        // §2.2: the server answers with the highest version it supports that is
+        // not above ours, so this is the selection.
+        let selected = peer.version.min(self.cfg.version);
+        if selected < VERSION {
+            self.abandon(cid, code::UNSUPPORTED_VERSION, "no version in common");
+            return Ok(());
+        }
+        // §8.2: carriers of one session settle the same version, so a later
+        // carrier that settles differently never joins it.
+        if self.session.version().is_some_and(|v| v != selected) {
+            self.abandon(
+                cid,
+                code::PROTOCOL_VIOLATION,
+                "carrier settled a different version",
+            );
+            return Ok(());
+        }
+        // §3.3: an unknown capability that is *required* is fatal, and the id
+        // goes in the reason so the peer can see what it asked for.
+        if let Some(id) = caps::unknown_required(&peer.caps, caps::KNOWN) {
+            let reason = format!("unknown required capability {id:#04x}");
+            self.abandon(cid, code::NO_COMMON_CAPABILITY, &reason);
+            return Ok(());
+        }
+        // §3.5: a session-scoped capability that contradicts the session fails
+        // this carrier's handshake and leaves the existing carriers untouched.
+        if !self.session.agree_caps(&peer.caps) {
+            self.abandon(
+                cid,
+                code::PROTOCOL_VIOLATION,
+                "session capabilities changed",
+            );
+            return Ok(());
+        }
+
+        let limits = Peer {
+            max_streams: peer.max_streams,
+            max_frame: peer.max_frame,
+            init_stream_window: peer.init_stream_window,
+            init_session_window: peer.init_session_window,
+            max_datagram: peer.max_datagram,
+            caps: peer.caps,
+        };
+        let carrier = self.carrier_mut(cid)?;
+        carrier.version = Some(selected);
+        carrier.hello_recv = true;
+        carrier.windows.peer_window(limits.init_session_window);
+        carrier.peer = Some(limits);
+
+        self.session.settle_version(selected);
+        // §8.4: the response rotates the token. A version-1 connection has no
+        // chain, and §2.3 forbids attaching a second carrier to one anyway.
+        if selected >= VERSION_V2 {
+            self.session.rotate_token(peer.session);
+        }
+        Ok(())
+    }
+
+    /// Ends one carrier's handshake the way draft 01 §5 and draft 02 §3.3 ask:
+    /// `ERROR` with the code, the carrier closed, and the session ended if that
+    /// was its last one.
+    fn abandon(&mut self, cid: CarrierId, code: u16, reason: &str) {
+        let payload = crate::client::messages::error_payload(code, reason);
+        if let Some(c) = self.carriers.get_mut(&cid) {
+            c.queue(frame::ERROR, 0, 0, &payload);
+            c.close();
+        }
+        if self.open_carriers() == 0 {
+            self.session.fail(PeerError::new(code, reason));
+        }
+    }
+}

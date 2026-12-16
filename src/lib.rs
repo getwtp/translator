@@ -1,7 +1,12 @@
-//! WTP v1 core.
+//! WTP core: draft 01's wire and draft 02's version-2 additions.
 //!
 //! A synchronous state machine. The host owns time and I/O; this owns protocol
 //! state. No async runtime, no sockets, no clock inside.
+//!
+//! One session — the identity, the token chain, the stream table and the
+//! session-wide stream id space — is served by one or more carriers, each of
+//! which owns its own `HELLO`, windows and lifetime (draft 02 §8). A v1 host sees
+//! only the single-connection face, which is the primary carrier.
 //!
 //! ```no_run
 //! use wtp::{Client, Config, ConnectOpts};
@@ -44,16 +49,23 @@ pub mod code {
 }
 
 pub mod abi;
+pub mod carrier;
 pub mod frame;
+pub mod session;
 pub mod wire;
 
 mod client;
 
+pub use carrier::CarrierId;
 pub use client::{Client, Config, ConnectOpts, Output, PeerError, Resolved, StreamId};
 pub use frame::{put_frame, put_string, put_varint};
 
-/// v1 protocol version.
+/// The version every peer speaks, and the floor of the negotiation (draft 01 §5).
 pub const VERSION: u16 = 1;
+
+/// The highest version this implementation offers (draft 02 §2.2). A peer that
+/// selects [`VERSION`] is a v1 peer in every respect.
+pub const VERSION_MAX: u16 = wire::VERSION_V2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
