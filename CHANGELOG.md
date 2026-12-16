@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.4.0 — 2026-12-16
+
+A minor release because the crate gained a codec, not because the wire moved: every
+v1 frame, field and vector is byte-identical to 1.3.1 and the `waf_*` ABI is
+untouched. What is new is that the version-2 frames of draft 02 can be read and
+written here at all, and that the golden vectors they are checked against now
+include them.
+
+### Added
+
+- **`src/wire/`** — encode and decode for the version-2 wire. `HELLO` in both
+  versions, with the caps *encoding* an explicit parameter rather than a guess
+  from the version field: draft 02 §3.4 keys it on the version the frame settles,
+  so a client offering 2 still writes v1 caps and a v1 peer parses it. The v1 TLV
+  and the v2 TLV with its flags byte, plus §3.3's unknown-required lookup that
+  names the id an `ERROR`/`NO_COMMON_CAPABILITY` carries. `CONNECT` with
+  `proto = 2` (one connected UDP association) and an `ip` option kept at all 4 or
+  16 bytes instead of being flattened to a v4 string. `DATAGRAM` with the
+  datagram boundary intact, a zero-length payload included. `RESUME`/`RESUMED` on
+  one payload layout (§7.3) with §7.4's two stream faults: an offset past what we
+  sent, and a stream id repeated in one frame. `frame::RESUME` (0x0f) and
+  `frame::RESUMED` (0x10) sit above every v1 id. No session state, no carrier
+  split, no client behaviour: negotiation and resumption are later work.
+- **The nine version-2 vectors.** `tests/vectors.json` is re-copied from
+  `spec/vectors.json` in the contract repository in the commit that reads them,
+  and `VENDORED_SHA256` follows it. `tests/vectors.rs` decodes and re-encodes
+  every one, so a codec that could not send what it reads fails too.
+
+### Changed
+
+- **One layout per message.** The v1 client now builds its `HELLO` and `CONNECT`
+  through `wire`, and `ConnectOpts` moved to `wire::connect` (still exported as
+  `wtp::ConnectOpts`). The bytes it sends are unchanged — the v1 vectors, core
+  and fuzz suites pass without an edit.
+- **Two bounds the spec states are enforced.** An auth token over 256 bytes is cut
+  rather than wrapped into a length byte that disagrees with the bytes behind it
+  (§4.1), and a `HELLO` without its caps length is refused rather than accepted
+  (§4.1 makes the field mandatory, and every peer sends it).
+
 ## 1.3.1 — 2026-12-16
 
 A patch release: no export is added, no public signature changes, and nothing on
