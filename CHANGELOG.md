@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.6.0 — 2026-12-16
+
 A new export and a new option field. The export count goes from 23 to 24; no
 frame, field, vector or capability value changes, and every existing export
 behaves exactly as it did.
