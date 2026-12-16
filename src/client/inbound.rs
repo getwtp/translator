@@ -153,6 +153,9 @@ impl Client {
         let fin = flags & frame::FIN_FLAG != 0;
         let done = {
             let Some(s) = self.streams.get_mut(&id) else {
+                if self.discard_for_ended_stream(id, len) {
+                    return Ok(());
+                }
                 return Err(Error::new(code::INVALID_STREAM, "data on unknown stream"));
             };
             // `accept` is atomic: it charges the stream window only once its
@@ -174,6 +177,9 @@ impl Client {
     fn on_fin(&mut self, id: StreamId) -> Result<()> {
         let done = {
             let Some(s) = self.streams.get_mut(&id) else {
+                if self.discard_for_ended_stream(id, 0) {
+                    return Ok(());
+                }
                 return Err(Error::new(code::INVALID_STREAM, "fin on unknown stream"));
             };
             s.fin_recv = true;
@@ -191,6 +197,16 @@ impl Client {
         let inc = frame::get_u32(payload, &mut o)? as i64;
 
         if id == 0 {
+            // Draft 02 §9.3: the session ledger carries the same 2^31-1 ceiling
+            // as a stream's draft 01 §7 window, and the increment that would
+            // pass it is refused the same way `Stream::grant` refuses it. The
+            // remedy cannot be a reset — stream 0 is not a stream — so the
+            // fault is connection scoped. Landing exactly on the limit is
+            // legal, because the rule is about the sum.
+            if self.session_send_window.saturating_add(inc) > i32::MAX as i64 {
+                self.fail_connection(code::FLOW_CONTROL_ERROR, "session window past 2^31-1");
+                return Ok(());
+            }
             self.session_send_window += inc;
             let ids: Vec<StreamId> = self
                 .streams
@@ -218,6 +234,30 @@ impl Client {
         }
         self.flush(id);
         Ok(())
+    }
+
+    /// §10.2: `DATA` or `FIN` for a stream that has already ended is a stream
+    /// fault, never a connection one. A side may reset a stream while the
+    /// peer's `DATA` is still in flight, so an ordinary cancel reaches this
+    /// path with no fault on either side.
+    ///
+    /// The bytes are discarded and the credit they took on arrival goes back to
+    /// the ledger, or the peer's window never refills and a stream that keeps
+    /// writing into a dead one shrinks the connection for good. Nothing answers
+    /// them: §4.4 forbids a second `RESET` on that id as much for the receiver
+    /// as for the sender, and §6 leaves a closed stream silent.
+    ///
+    /// False when the id never existed at all, which is a different fault and
+    /// still the caller's `INVALID_STREAM`.
+    fn discard_for_ended_stream(&mut self, id: StreamId, len: u32) -> bool {
+        if !self.finished.contains_key(&id) {
+            return false;
+        }
+        // Charged on arrival, then released, exactly as a live stream's bytes
+        // are: the ledger invariant counts both sides of the pair.
+        self.session_recv_window -= len;
+        self.release_credit(len as usize);
+        true
     }
 
     fn on_reset(&mut self, id: StreamId, payload: &[u8]) -> Result<()> {

@@ -785,6 +785,40 @@ fn a_window_that_would_pass_the_limit_resets_the_stream() {
 }
 
 #[test]
+fn a_session_window_that_would_pass_the_limit_is_a_connection_error() {
+    // translator#21, draft 02 §9.3: the session ledger takes the same 2^31-1
+    // ceiling as a stream's. Stream 0 cannot be reset, so the remedy is
+    // connection scoped — `ERROR`/`FLOW_CONTROL_ERROR`, which draft 01 §4.8
+    // reserves for failures that belong to the whole connection — and the
+    // carrier is closed after it.
+    let mut c = ready(4096, 65_536);
+    let room = i32::MAX as u32 - 65_536;
+
+    // The rule is about the sum, so exactly the limit is still legal.
+    c.on_bytes(&one(frame::WINDOW, 0, 0, &room.to_le_bytes()))
+        .unwrap();
+    assert!(c.take_output().is_empty(), "a legal grant is not answered");
+    assert!(c.connection_error().is_none());
+
+    c.on_bytes(&one(frame::WINDOW, 0, 0, &1u32.to_le_bytes()))
+        .unwrap();
+
+    let f = frames(&c.take_output());
+    assert_eq!(f.len(), 1, "the overflow is refused on the wire");
+    assert_eq!(f[0].0, frame::ERROR, "there is no stream to RESET");
+    assert_eq!(f[0].2, 0);
+    assert_eq!(
+        u16::from_le_bytes([f[0].3[0], f[0].3[1]]),
+        code::FLOW_CONTROL_ERROR
+    );
+    assert_eq!(c.connection_error(), Some(code::FLOW_CONTROL_ERROR));
+    assert!(
+        c.open("example.com", 443, ConnectOpts::default()).is_err(),
+        "the connection is over"
+    );
+}
+
+#[test]
 fn reset_streams_release_their_slot() {
     // The other half of translator#1: a stream the peer reset is closed and
     // silent (§6), so it must not hold a slot either.
@@ -884,6 +918,63 @@ fn a_reset_leaves_the_whole_window_for_the_next_stream() {
         .unwrap_or_else(|e| panic!("a full window must still be transferable: {e}"));
     let mut buf = [0u8; 64];
     assert_eq!(c.read(id, &mut buf).unwrap(), 64, "and it all arrives");
+}
+
+#[test]
+fn a_short_session_window_is_credited_back_for_data_after_a_reset() {
+    // draft 02 §10.2, and translator#22 read the other way: a frame for a
+    // stream that has already ended is a stream fault, never a connection one.
+    // A side may reset a stream while the peer's DATA is still in flight, so
+    // the bytes are discarded, the credit they took on arrival returns to the
+    // ledger, and nothing answers them — §4.4 forbids a second `RESET` as much
+    // for the receiver as for the sender.
+    let mut c = Client::new(Config {
+        init_stream_window: 64,
+        init_session_window: 64,
+        ..Config::default()
+    });
+    c.on_bytes(&server_hello(64, 64, 65_536)).unwrap();
+    let a = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.on_bytes(&reset_frame(a, code::DEST_REFUSED)).unwrap();
+    assert_eq!(c.poll().closed, vec![(a, code::DEST_REFUSED)]);
+    c.take_output();
+
+    c.on_bytes(&one(frame::DATA, 0, a, &[0u8; 40]))
+        .unwrap_or_else(|e| panic!("data on a reset stream is not a connection fault: {e}"));
+    assert_eq!(
+        session_grants(&c.take_output()),
+        vec![40],
+        "the bytes were charged on arrival, so the ledger hands the credit back"
+    );
+    assert!(c.poll().closed.is_empty(), "the stream already ended once");
+    assert!(c.connection_error().is_none(), "and it is still a session");
+
+    // Without the credit back, one 40-byte frame into a dead stream would leave
+    // the connection short for good: 64 - 40 is all a later stream would get.
+    let b = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.on_bytes(&one(frame::DATA, 0, b, &[0u8; 64]))
+        .unwrap_or_else(|e| panic!("a full window must still be transferable: {e}"));
+    let mut buf = [0u8; 64];
+    assert_eq!(c.read(b, &mut buf).unwrap(), 64, "and it all arrives");
+}
+
+#[test]
+fn a_frame_for_an_id_that_never_existed_is_still_invalid() {
+    // The other side of the same rule: §10.2 is about an id that ended. An id
+    // this side never opened is a protocol violation, not a stream fault.
+    let mut c = ready(4096, 65_536);
+    let a = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.on_bytes(&reset_frame(a, code::DEST_REFUSED)).unwrap();
+    c.take_output();
+
+    c.on_bytes(&one(frame::FIN, 0, a, &[]))
+        .unwrap_or_else(|e| panic!("fin on a reset stream is the same stream fault: {e}"));
+    assert!(c.take_output().is_empty(), "a closed stream stays silent");
+
+    let err = c
+        .on_bytes(&one(frame::DATA, 0, a + 100, &[0u8; 1]))
+        .unwrap_err();
+    assert_eq!(err.code, code::INVALID_STREAM);
 }
 
 #[test]

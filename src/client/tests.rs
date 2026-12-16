@@ -122,6 +122,18 @@ fn peer_reset(id: u32) -> Vec<u8> {
     msg
 }
 
+/// Feeds one frame and keeps a refusal attributable to it. `on_bytes` leaves
+/// the frames it did not reach in `inbuf`, so an ignored error here would come
+/// back out of a later, unrelated step; the walk is about accounting, so the
+/// refused frame is dropped instead.
+fn feed(c: &mut Client, msg: &[u8]) -> crate::Result<()> {
+    let r = c.on_bytes(msg);
+    if r.is_err() {
+        c.inbuf.clear();
+    }
+    r
+}
+
 #[test]
 fn the_recv_ledger_balances_through_every_path() {
     // Deterministic: the same seed replays the same walk. Small windows so that
@@ -136,7 +148,7 @@ fn the_recv_ledger_balances_through_every_path() {
         let tag = format!("step {step}");
         let live: Vec<u32> = c.streams.keys().copied().collect();
 
-        match rng.below(14) {
+        match rng.below(16) {
             0..=1 => {
                 let free = (c.streams.len() as u32) < c.peer_max_streams;
                 let r = c.open("example.com", 443, ConnectOpts::default());
@@ -165,12 +177,12 @@ fn the_recv_ledger_balances_through_every_path() {
                 if let Some(id) = pick(&mut rng, &live) {
                     let n = rng.below(17);
                     let fin = rng.below(4) == 0;
-                    let _ = c.on_bytes(&peer_data(id, n, fin));
+                    let _ = feed(&mut c, &peer_data(id, n, fin));
                 }
             }
             9 => {
                 if let Some(id) = pick(&mut rng, &live) {
-                    let _ = c.on_bytes(&peer_fin(id));
+                    let _ = feed(&mut c, &peer_fin(id));
                 }
             }
             10..=11 => {
@@ -178,7 +190,31 @@ fn the_recv_ledger_balances_through_every_path() {
                     if rng.below(2) == 0 {
                         let _ = c.reset(id, code::INTERNAL);
                     } else {
-                        let _ = c.on_bytes(&peer_reset(id));
+                        let _ = feed(&mut c, &peer_reset(id));
+                    }
+                }
+            }
+            12..=13 => {
+                // §10.2: a frame for a stream that has already ended is a
+                // stream fault. It must be discarded with its credit returned —
+                // and it must never turn into a connection fault, which is what
+                // the old `INVALID_STREAM` from the unknown-stream path was.
+                let ended: Vec<u32> = c.finished.keys().copied().collect();
+                if let Some(id) = pick(&mut rng, &ended) {
+                    let msg = if rng.below(3) == 0 {
+                        peer_fin(id)
+                    } else {
+                        peer_data(id, rng.below(17), rng.below(4) == 0)
+                    };
+                    if let Err(e) = feed(&mut c, &msg) {
+                        // The session window itself is the one refusal left, and
+                        // only because a live stream's unread bytes can hold all
+                        // of it.
+                        assert_eq!(
+                            e.code,
+                            code::FLOW_CONTROL_ERROR,
+                            "{tag}: a frame for an ended stream is a stream fault"
+                        );
                     }
                 }
             }
@@ -200,7 +236,7 @@ fn the_recv_ledger_balances_through_every_path() {
             payload.push(0);
             let mut msg = Vec::new();
             frame::put_frame(&mut msg, frame::GOAWAY, 0, 0, &payload);
-            let _ = c.on_bytes(&msg);
+            let _ = feed(&mut c, &msg);
         }
 
         // The host ships whatever is queued; the ledger is ours to keep either way.
