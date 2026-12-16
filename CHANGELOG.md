@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.3.1 — 2026-12-16
+
+A patch release: no export is added, no public signature changes, and nothing on
+the wire moved — no frame, field or vector changed. Three fixes in the core, all
+of them cases where a peer could drive the connection into a state the host
+would read as its own failure.
 
 ### Fixed
 
@@ -9,7 +14,7 @@
   of growing the ledger without limit. Draft 01 §7 gives every window that
   ceiling but only names a stream `RESET` as the remedy, and stream 0 is not a
   stream; draft 02 §9.3 rules the fault connection scoped. Landing exactly on
-  the limit stays legal.
+  the limit stays legal. (#21)
 - `DATA` or `FIN` for a stream that has already ended — reset by either side,
   cleanly closed, or implicitly reset by `GOAWAY` — is a stream fault rather
   than an error out of `on_bytes`: the bytes are discarded, the credit they took
@@ -17,7 +22,15 @@
   nothing answers them, in particular not a second `RESET` (draft 02 §10.2,
   draft 01 §4.4 and §6). A peer that kept writing into a reset stream used to
   drive the host's `on_bytes` return negative, which a host reads as a
-  connection failure, and its credit was never handed back.
+  connection failure, and its credit was never handed back. (#22)
+- `on_bytes` consumes the frames it has already handled before returning an
+  error: the buffer used to be drained after the loop, so a frame `handle`
+  refused left the ones before it still buffered, and a host that retried
+  applied them a second time — 40 bytes and a refused byte in one carrier
+  message on a 64-byte window became an 80-byte overrun the peer never
+  committed. The refused frame is dropped too, since re-refusing the same bytes
+  forever is not progress; frames after it run exactly once on the next call.
+  (#26)
 
 ## 1.3.0 — 2026-12-15
 
