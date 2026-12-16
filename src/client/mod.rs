@@ -492,6 +492,16 @@ impl Client {
         }
     }
 
+    /// Ends the connection the way draft 01 §4.8 defines it: `ERROR` on the
+    /// wire, its code kept for the host, and nothing more sent. Used where the
+    /// fault belongs to the connection and there is no stream to reset — the
+    /// session ledger's ceiling (draft 02 §9.3) is the only such fault v1 has.
+    pub(crate) fn fail_connection(&mut self, code: u16, reason: &str) {
+        self.conn_error = Some(PeerError::new(code, reason));
+        let payload = messages::error_payload(code, reason);
+        frame::put_frame(&mut self.out, frame::ERROR, 0, 0, &payload);
+    }
+
     /// Retires a stream: its slot in the table, its receive buffer, and the share
     /// of the session window that buffer was holding. `code` is how it ended, for
     /// the one read that still gets an answer.

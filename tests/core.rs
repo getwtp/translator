@@ -785,6 +785,40 @@ fn a_window_that_would_pass_the_limit_resets_the_stream() {
 }
 
 #[test]
+fn a_session_window_that_would_pass_the_limit_is_a_connection_error() {
+    // translator#21, draft 02 §9.3: the session ledger takes the same 2^31-1
+    // ceiling as a stream's. Stream 0 cannot be reset, so the remedy is
+    // connection scoped — `ERROR`/`FLOW_CONTROL_ERROR`, which draft 01 §4.8
+    // reserves for failures that belong to the whole connection — and the
+    // carrier is closed after it.
+    let mut c = ready(4096, 65_536);
+    let room = i32::MAX as u32 - 65_536;
+
+    // The rule is about the sum, so exactly the limit is still legal.
+    c.on_bytes(&one(frame::WINDOW, 0, 0, &room.to_le_bytes()))
+        .unwrap();
+    assert!(c.take_output().is_empty(), "a legal grant is not answered");
+    assert!(c.connection_error().is_none());
+
+    c.on_bytes(&one(frame::WINDOW, 0, 0, &1u32.to_le_bytes()))
+        .unwrap();
+
+    let f = frames(&c.take_output());
+    assert_eq!(f.len(), 1, "the overflow is refused on the wire");
+    assert_eq!(f[0].0, frame::ERROR, "there is no stream to RESET");
+    assert_eq!(f[0].2, 0);
+    assert_eq!(
+        u16::from_le_bytes([f[0].3[0], f[0].3[1]]),
+        code::FLOW_CONTROL_ERROR
+    );
+    assert_eq!(c.connection_error(), Some(code::FLOW_CONTROL_ERROR));
+    assert!(
+        c.open("example.com", 443, ConnectOpts::default()).is_err(),
+        "the connection is over"
+    );
+}
+
+#[test]
 fn reset_streams_release_their_slot() {
     // The other half of translator#1: a stream the peer reset is closed and
     // silent (§6), so it must not hold a slot either.

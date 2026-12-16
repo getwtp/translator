@@ -191,6 +191,16 @@ impl Client {
         let inc = frame::get_u32(payload, &mut o)? as i64;
 
         if id == 0 {
+            // Draft 02 §9.3: the session ledger carries the same 2^31-1 ceiling
+            // as a stream's draft 01 §7 window, and the increment that would
+            // pass it is refused the same way `Stream::grant` refuses it. The
+            // remedy cannot be a reset — stream 0 is not a stream — so the
+            // fault is connection scoped. Landing exactly on the limit is
+            // legal, because the rule is about the sum.
+            if self.session_send_window.saturating_add(inc) > i32::MAX as i64 {
+                self.fail_connection(code::FLOW_CONTROL_ERROR, "session window past 2^31-1");
+                return Ok(());
+            }
             self.session_send_window += inc;
             let ids: Vec<StreamId> = self
                 .streams

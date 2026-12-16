@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A `WINDOW` increment that would take the **session** window past 2^31-1 is
+  answered with `ERROR`/`FLOW_CONTROL_ERROR` and the carrier is closed, instead
+  of growing the ledger without limit. Draft 01 §7 gives every window that
+  ceiling but only names a stream `RESET` as the remedy, and stream 0 is not a
+  stream; draft 02 §9.3 rules the fault connection scoped. Landing exactly on
+  the limit stays legal.
+
 ## 1.3.0 — 2026-12-15
 
 A minor release because the ABI gained two symbols, not because anything on the

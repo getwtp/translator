@@ -181,3 +181,17 @@ pub fn reset_payload(code: u16) -> Vec<u8> {
     p.push(0);
     p
 }
+
+/// `ERROR` payload: the same `code:u16, reason:string` layout as `RESET` (§4.8),
+/// with the reason §12 bounds so a long one cannot overflow its length byte.
+pub fn error_payload(code: u16, reason: &str) -> Vec<u8> {
+    let mut p = Vec::new();
+    frame::put_u16(&mut p, code);
+    let mut end = reason.len().min(MAX_REASON);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    p.push(end as u8);
+    p.extend_from_slice(&reason.as_bytes()[..end]);
+    p
+}
