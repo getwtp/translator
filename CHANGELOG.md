@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed
+
+- **The datagram offer repeated the carrier entry the way §3.5 asks.** A client
+  with `Config::datagrams` set packed all three carrier values into one
+  `carrier` capability entry; §3.5 says the value list "may repeat. Repeat the
+  entry once per value", and a relay reads one value per entry. Posthouse read
+  the packed entry as no carrier at all and refused the `HELLO` with
+  `PROTOCOL_VIOLATION`, so no translator-built client — the browser path
+  included — could attach a WebTransport carrier. `client_caps` now emits one
+  entry per value, in both caps encodings. Priority and datagram-reliability are
+  unchanged.
+
 ## 1.7.0 — 2026-12-16
 
 Datagrams reachable from a host. No frame, field, vector or capability value

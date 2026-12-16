@@ -19,20 +19,29 @@ use crate::carrier::{CarrierId, Peer};
 /// The carriers this half will attach or serve (§3.5.1). A WebSocket carrier
 /// always; a `webtransport` one when the host asked for datagrams, and value `4`
 /// with it, because a carrier that cannot lose a datagram cannot carry one.
+///
+/// §3.5 says `carrier`'s value list "may repeat. Repeat the entry once per
+/// value", and a relay reads one value per entry: each carrier value is its own
+/// entry here, never a packed list a reader would see as only its first value.
 fn client_caps(datagrams: bool) -> Vec<Cap> {
-    let mut carrier = vec![caps::CARRIER_WS];
+    let mut caps = vec![Cap::new(caps::CARRIER, false, &[caps::CARRIER_WS])];
     if datagrams {
-        carrier.push(caps::CARRIER_WEBTRANSPORT);
-        carrier.push(caps::CARRIER_WEBTRANSPORT_DATAGRAM);
+        caps.push(Cap::new(
+            caps::CARRIER,
+            false,
+            &[caps::CARRIER_WEBTRANSPORT],
+        ));
+        caps.push(Cap::new(
+            caps::CARRIER,
+            false,
+            &[caps::CARRIER_WEBTRANSPORT_DATAGRAM],
+        ));
     }
-    let mut caps = vec![
-        Cap::new(caps::CARRIER, false, &carrier),
-        // §3.5.2: weights are declared advisory by `0` and honoured by `1`. The
-        // client sets weights on `CONNECT` either way; the relay is the side that
-        // schedules by them, and this is the offer the pinned
-        // `caps-v1-downgrade` vector describes.
-        Cap::new(caps::PRIORITY, false, &[1]),
-    ];
+    // §3.5.2: weights are declared advisory by `0` and honoured by `1`. The
+    // client sets weights on `CONNECT` either way; the relay is the side that
+    // schedules by them, and this is the offer the pinned
+    // `caps-v1-downgrade` vector describes.
+    caps.push(Cap::new(caps::PRIORITY, false, &[1]));
     if datagrams {
         // §3.5.2: `0` is best effort, which is what a carrier that can drop
         // allows. Required, because an association whose datagrams the peer will
