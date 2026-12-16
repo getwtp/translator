@@ -1,11 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 — 2026-12-16
 
 The session/carrier split of draft 02 §8, and version negotiation in `HELLO`
-(§2). No frame, field, vector, capability value or `waf_*` export changed: every
-v1 suite passes without an edit to its behaviour, and a v2 client that meets a v1
-relay is a v1 client on the wire.
+(§2). A minor release because the crate grew public API — six methods and two
+`Config` fields — not because the wire moved: no frame, field, vector, capability
+value or `waf_*` export changed, every v1 suite passes without an edit to its
+behaviour, and a v2 client that meets a v1 relay is a v1 client on the wire.
 
 ### Added
 
@@ -35,6 +36,21 @@ relay is a v1 client on the wire.
   implies** (§3.4), an unknown capability with `required` set ends the handshake
   with `ERROR`/`NO_COMMON_CAPABILITY` naming the id (§3.3), and a session-scoped
   capability that changes between carriers keeps that carrier out (§3.5).
+
+### Not in this release
+
+Track A of draft 02 is not finished, and this release should not be read as
+saying it is. What is here is the carrier split and version negotiation only.
+
+- **Resumption and replay buffers (A5).** `RESUME` and `RESUMED` decode and
+  encode, but nothing here stores what it would have to replay, and no closed
+  stream can be picked up again.
+- **Datagrams and `CONNECT proto = 2` (A3).** `DATAGRAM` is a codec and a refusal;
+  a session still opens TCP streams only, and the relay-side quotas an
+  association would need do not exist.
+- **Weight scheduling across carriers (A4).** A session may now hold several
+  carriers, but its streams are pinned where their `CONNECT` went and the session
+  drains them; it does not yet choose among carriers by weight.
 
 ## 1.4.0 — 2026-12-16
 
