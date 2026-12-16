@@ -37,6 +37,15 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - name: The tag must be the crate's version
+        run: |
+          crate=$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          if [ "v$crate" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml's version $crate: bump the crate and retag, or move the tag"
+            exit 1
+          fi
+          echo "tag $GITHUB_REF_NAME is the crate's version"
       - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --target wasm32-unknown-unknown
@@ -44,5 +53,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "Built from the tag by CI." 2>/dev/null || true
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME already exists; attaching the wasm to it"
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "Built from the tag by CI."
+          fi
           gh release upload "$GITHUB_REF_NAME" target/wasm32-unknown-unknown/release/wtp.wasm --clobber
