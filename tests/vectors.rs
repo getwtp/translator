@@ -2,6 +2,7 @@ use std::fs;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use wtp::wire::{caps, connect, datagram, hello, resume};
 use wtp::{frame, Client, Config, ConnectOpts};
 
 // The vectors are vendored into this crate so it can leave the repository they
@@ -14,7 +15,7 @@ use wtp::{frame, Client, Config, ConnectOpts};
 // SHA-256 of `spec/vectors.json` at the commit this copy was taken from, as
 // the contract repository stores it. Bumped only in the commit that re-vendors
 // the file, never to make a failing test green.
-const VENDORED_SHA256: &str = "090d4540d88a954a3a41343d860e07e863efddbecca84020c1811ed414b9af35";
+const VENDORED_SHA256: &str = "380040d2b3a7c118e0f2c295fc58a19518ff33c0e933364e9f5a5d973ce4b8bf";
 
 fn load() -> Value {
     serde_json::from_str(include_str!("vectors.json")).expect("parse vectors")
@@ -320,4 +321,315 @@ fn connect_vector_matches_the_encoder() {
     assert_eq!(payload[o], 0x01, "ip option");
     assert_eq!(payload[o + 1] as usize, ip.len());
     assert_eq!(&payload[o + 2..], &ip[..]);
+}
+
+// ---- draft 02: the nine version-2 vectors (§14) ----
+
+fn u64_of(v: &Value, key: &str) -> u64 {
+    v[key].as_u64().unwrap_or_else(|| panic!("{key}"))
+}
+
+#[test]
+fn v2_hello_vectors_round_trip() {
+    let v = load();
+    for entry in v["v2"]["hello"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let bytes = hex(entry["hex"].as_str().unwrap());
+        let (f, used) = frame::parse_frame(&bytes, 1 << 20).unwrap().unwrap();
+        assert_eq!(used, bytes.len(), "{name} length");
+        assert_eq!(f.kind, frame::HELLO, "{name} kind");
+        assert_eq!(f.flags, 0, "{name} flags");
+        assert_eq!(f.stream, 0, "{name} stream");
+
+        let encoding = match entry["capsVersion"].as_u64().unwrap() {
+            2 => caps::Encoding::V2,
+            1 => caps::Encoding::V1,
+            other => panic!("{name}: unknown caps encoding {other}"),
+        };
+        let h = hello::decode(f.payload, encoding).unwrap();
+        assert_eq!(h.version as u64, u64_of(entry, "version"), "{name} version");
+        assert_eq!(
+            h.session,
+            hex(entry["sessionHex"].as_str().unwrap()),
+            "{name} session"
+        );
+        assert_eq!(
+            h.token,
+            hex(entry["tokenHex"].as_str().unwrap()),
+            "{name} token"
+        );
+        assert_eq!(
+            h.max_streams as u64,
+            u64_of(entry, "maxStreams"),
+            "{name} maxStreams"
+        );
+        assert_eq!(
+            h.init_stream_window as u64,
+            u64_of(entry, "initStreamWindow"),
+            "{name} initStreamWindow"
+        );
+        assert_eq!(
+            h.init_session_window as u64,
+            u64_of(entry, "initSessionWindow"),
+            "{name} initSessionWindow"
+        );
+        assert_eq!(
+            h.max_frame as u64,
+            u64_of(entry, "maxFrame"),
+            "{name} maxFrame"
+        );
+        assert_eq!(
+            h.max_datagram as u64,
+            u64_of(entry, "maxDatagram"),
+            "{name} maxDatagram"
+        );
+        assert_eq!(
+            caps::encode(&h.caps, encoding).unwrap(),
+            hex(entry["capsHex"].as_str().unwrap()),
+            "{name} caps"
+        );
+
+        let mut out = Vec::new();
+        frame::put_frame(
+            &mut out,
+            frame::HELLO,
+            0,
+            0,
+            &hello::encode(&h, encoding).unwrap(),
+        );
+        assert_eq!(out, bytes, "{name} re-encodes");
+    }
+}
+
+#[test]
+fn v2_caps_vectors_pin_the_flags_byte() {
+    let v = load();
+    for entry in v["v2"]["caps"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let encoding = match entry["encoding"].as_u64().unwrap() {
+            2 => caps::Encoding::V2,
+            1 => caps::Encoding::V1,
+            other => panic!("{name}: unknown caps encoding {other}"),
+        };
+        let blob = hex(entry["hex"].as_str().unwrap());
+        let decoded = caps::decode(&blob, encoding).unwrap();
+
+        let got: Vec<(u8, bool, Vec<u8>)> = decoded
+            .iter()
+            .map(|c| (c.id, c.required, c.value.clone()))
+            .collect();
+        let want: Vec<(u8, bool, Vec<u8>)> = entry["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    u64_of(e, "id") as u8,
+                    e["required"].as_bool().unwrap(),
+                    hex(e["valueHex"].as_str().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(got, want, "{name}");
+        assert_eq!(
+            caps::encode(&decoded, encoding).unwrap(),
+            blob,
+            "{name} re-encodes"
+        );
+
+        if let Some(id) = entry["unknownRequiredId"].as_u64() {
+            assert_eq!(
+                caps::unknown_required(&decoded, caps::KNOWN),
+                Some(id as u8),
+                "{name}: the unknown required id is what the ERROR names"
+            );
+            for ignored in entry["ignoredIds"].as_array().unwrap() {
+                let id = ignored.as_u64().unwrap() as u8;
+                assert!(!caps::KNOWN.contains(&id), "{name}: {id} is unknown");
+                assert!(
+                    decoded.iter().any(|c| c.id == id && !c.required),
+                    "{name}: {id} without the bit is ignored, not refused"
+                );
+            }
+            assert_eq!(
+                u64_of(entry, "code") as u16,
+                wtp::code::NO_COMMON_CAPABILITY,
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn v2_caps_v1_decoder_cannot_read_the_v2_encoding() {
+    // §3.2 and §3.4: the flags byte makes the v2 blob unreadable to a v1 peer,
+    // which is why a version-offering HELLO must use the v1 encoding.
+    let v = load();
+    let hello_entry = v["v2"]["hello"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "caps-v1-downgrade")
+        .expect("the downgrade vector");
+    let blob = hex(hello_entry["capsHex"].as_str().unwrap());
+
+    let as_v1 = caps::decode(&blob, caps::Encoding::V1).unwrap();
+    let ids: Vec<u8> = as_v1.iter().map(|c| c.id).collect();
+    assert_eq!(
+        ids,
+        vec![caps::CARRIER, caps::PRIORITY],
+        "a v1 peer reads it"
+    );
+
+    let flags = v["v2"]["caps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "caps-v2-flags")
+        .unwrap();
+    let as_v1 = caps::decode(&hex(flags["hex"].as_str().unwrap()), caps::Encoding::V1).unwrap();
+    let ids: Vec<u8> = as_v1.iter().map(|c| c.id).collect();
+    assert_ne!(
+        ids,
+        vec![caps::PRIORITY, caps::CARRIER],
+        "garbled, not the same list"
+    );
+}
+
+#[test]
+fn v2_datagram_vectors_keep_one_datagram_per_frame() {
+    let v = load();
+    for entry in v["v2"]["datagrams"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let bytes = hex(entry["hex"].as_str().unwrap());
+        let (f, _) = frame::parse_frame(&bytes, 1 << 20).unwrap().unwrap();
+        assert_eq!(f.kind, frame::DATAGRAM, "{name}");
+        assert_eq!(f.stream as u64, u64_of(entry, "stream"), "{name}");
+        assert_eq!(
+            datagram::payload(&f).unwrap(),
+            &hex(entry["payloadHex"].as_str().unwrap())[..],
+            "{name} payload"
+        );
+
+        let mut out = Vec::new();
+        datagram::put(&mut out, f.stream, f.payload).unwrap();
+        assert_eq!(out, bytes, "{name} re-encodes");
+        if f.payload.is_empty() {
+            assert_eq!(
+                bytes.len(),
+                4,
+                "{name}: zero-length is a datagram, not an empty frame"
+            );
+        }
+    }
+}
+
+#[test]
+fn v2_connect_udp_ip6_keeps_all_16_bytes() {
+    let v = load();
+    let entry = &v["v2"]["connect"];
+    let bytes = hex(entry["hex"].as_str().unwrap());
+    let (f, _) = frame::parse_frame(&bytes, 1 << 20).unwrap().unwrap();
+    assert_eq!(f.kind, frame::CONNECT);
+    assert_eq!(f.stream as u64, u64_of(entry, "stream"));
+
+    let req = connect::parse(f.payload).unwrap();
+    assert_eq!(req.proto, connect::UDP);
+    assert_eq!(req.proto as u64, u64_of(entry, "proto"));
+    assert_eq!(req.port as u64, u64_of(entry, "port"));
+    assert_eq!(req.host, entry["host"].as_str().unwrap());
+    assert_eq!(
+        req.ip().expect("the vector carries an address literal"),
+        &hex(entry["ipHex"].as_str().unwrap())[..],
+        "all 16 bytes, in order"
+    );
+    assert_eq!(req.weight(), connect::DEFAULT_WEIGHT, "no weight option");
+
+    let opts = connect::ConnectOpts {
+        ip: req.ip().map(<[u8]>::to_vec),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    frame::put_frame(
+        &mut out,
+        frame::CONNECT,
+        0,
+        f.stream,
+        &connect::encode(req.proto, &req.host, req.port, &opts).unwrap(),
+    );
+    assert_eq!(out, bytes, "re-encodes");
+}
+
+#[test]
+fn v2_resume_vectors_share_one_layout() {
+    let v = load();
+    for entry in v["v2"]["resume"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let bytes = hex(entry["hex"].as_str().unwrap());
+        let (f, _) = frame::parse_frame(&bytes, 1 << 20).unwrap().unwrap();
+        assert_eq!(f.kind as u64, u64_of(entry, "type"), "{name} type");
+        assert_eq!(f.stream as u64, u64_of(entry, "stream"), "{name} stream");
+
+        let entries = resume::decode(f.payload).unwrap();
+        let want: Vec<resume::StreamState> = entry["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| resume::StreamState {
+                stream: u64_of(e, "stream") as u32,
+                recv_offset: u64_of(e, "recvOffset") as u32,
+                sent_offset: u64_of(e, "sentOffset") as u32,
+                flags: u64_of(e, "flags") as u8,
+                code: u64_of(e, "code") as u16,
+            })
+            .collect();
+        assert_eq!(entries.len() as u64, u64_of(entry, "count"), "{name} count");
+        assert_eq!(entries, want, "{name} entries");
+        assert_eq!(
+            resume::encode(&entries).unwrap(),
+            f.payload,
+            "{name} re-encodes"
+        );
+
+        if let Some(resumed) = entry["resumedHex"].as_str() {
+            let resumed_bytes = hex(resumed);
+            let (g, _) = frame::parse_frame(&resumed_bytes, 1 << 20)
+                .unwrap()
+                .unwrap();
+            assert_eq!(g.kind as u64, u64_of(entry, "resumedType"), "{name}");
+            assert_eq!(g.payload, f.payload, "{name}: one payload, two frame types");
+        }
+    }
+}
+
+#[test]
+fn v2_resume_impossible_offset_is_a_stream_fault() {
+    let v = load();
+    let entry = v["v2"]["resume"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "resume-impossible-offset")
+        .expect("the rejection vector");
+    let bytes = hex(entry["hex"].as_str().unwrap());
+    let (f, _) = frame::parse_frame(&bytes, 1 << 20).unwrap().unwrap();
+    let entries = resume::decode(f.payload).unwrap();
+    let own_sent = u64_of(entry, "ownSentOffset") as u32;
+
+    let faulty: Vec<u32> = entries
+        .iter()
+        .filter(|e| resume::impossible_offset(e, own_sent))
+        .map(|e| e.stream)
+        .collect();
+    assert_eq!(faulty, vec![u64_of(entry, "faultyStream") as u32]);
+    assert!(
+        !resume::impossible_offset(&entries[0], entries[0].recv_offset),
+        "an offset equal to what we sent is not a fault"
+    );
+    assert_eq!(resume::duplicate_stream(&entries), None);
+    assert_eq!(
+        resume::duplicate_stream(&[entries[0], entries[0]]),
+        Some(entries[0].stream),
+        "§7.4: one id twice in a frame"
+    );
 }

@@ -45,15 +45,7 @@ impl Default for Config {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ConnectOpts {
-    /// IPv4 or IPv6 bytes. When present the relay must not resolve the host.
-    pub ip: Option<Vec<u8>>,
-    /// Advisory scheduling weight, 1..=255.
-    pub weight: Option<u8>,
-    /// Opaque label for logs and attribution.
-    pub tag: Option<String>,
-}
+pub use crate::wire::connect::ConnectOpts;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
