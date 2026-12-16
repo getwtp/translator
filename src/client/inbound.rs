@@ -39,14 +39,27 @@ impl Client {
         };
 
         let mut offset = 0usize;
-        while let Some(next) = self.parse_one(offset, limit)? {
-            self.handle(next.kind, next.flags, next.stream, &next.payload)?;
+        let outcome = loop {
+            let next = match self.parse_one(offset, limit) {
+                Ok(Some(next)) => next,
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            };
+            // Consumed whether or not `handle` accepts it. A frame that was
+            // refused must not come back out of a later call — a host that
+            // retries could never get past it — and the frames before it were
+            // already applied, so leaving them behind applies them twice: the
+            // same 40 bytes charged twice is a window overrun the peer never
+            // committed.
             offset += next.used;
-        }
+            if let Err(e) = self.handle(next.kind, next.flags, next.stream, &next.payload) {
+                break Err(e);
+            }
+        };
         if offset > 0 {
             self.inbuf.drain(..offset);
         }
-        Ok(())
+        outcome
     }
 
     fn parse_one(&self, offset: usize, limit: usize) -> Result<Option<Inbound>> {
