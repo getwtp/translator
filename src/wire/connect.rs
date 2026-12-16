@@ -25,8 +25,12 @@ pub const MAX_TAG: usize = 64;
 pub struct ConnectOpts {
     /// IPv4 (4 bytes) or IPv6 (16 bytes). The relay MUST NOT resolve when present.
     pub ip: Option<Vec<u8>>,
-    /// Advisory scheduling weight, 1..=255.
+    /// Scheduling weight, 1..=255 (draft 01 §9). Advisory unless the relay
+    /// advertises `priority = 1` (draft 02 §3.5).
     pub weight: Option<u8>,
+    /// The stream whose completion this one waits behind: a relay that honours
+    /// `priority` never serves this stream ahead of a live parent.
+    pub parent: Option<u32>,
     /// Opaque label for logs and attribution.
     pub tag: Option<String>,
 }
@@ -59,6 +63,13 @@ impl Connect {
         self.option(WEIGHT)
             .and_then(|v| v.first().copied())
             .unwrap_or(DEFAULT_WEIGHT)
+    }
+
+    /// §4.2: the stream this one waits behind, when it named one.
+    pub fn parent(&self) -> Option<u32> {
+        self.option(PARENT)
+            .and_then(|v| frame::get_varint(v).ok())
+            .map(|(id, _)| id)
     }
 
     /// The `tag` option, which is a `string` inside the option value (§4.2).
@@ -121,11 +132,17 @@ fn options(opts: &ConnectOpts) -> Result<Vec<u8>> {
         put_option(&mut tlvs, IP, ip)?;
     }
     if let Some(weight) = opts.weight {
-        // §4.2 and §9: weight is an advisory scheduling weight, 1..=255.
+        // §4.2 and §9: weight is a scheduling weight, 1..=255.
         if weight == 0 {
             return Err(Error::protocol("connect weight must be 1..=255"));
         }
         put_option(&mut tlvs, WEIGHT, &[weight])?;
+    }
+    if let Some(parent) = opts.parent {
+        // §4.2: the parent is a varint, so the option value is that encoding.
+        let mut value = Vec::new();
+        frame::put_varint(&mut value, parent);
+        put_option(&mut tlvs, PARENT, &value)?;
     }
     if let Some(tag) = &opts.tag {
         // §12 bounds a tag at 64 bytes, and the value is a string, whose own

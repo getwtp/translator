@@ -1,3 +1,4 @@
+use wtp::wire::connect::parse as parse_connect;
 use wtp::{code, frame, Client, Config, ConnectOpts, Error};
 
 fn client() -> Client {
@@ -1188,6 +1189,7 @@ fn connect_options_round_trip_with_their_lengths() {
     let opts = ConnectOpts {
         ip: Some(vec![127, 0, 0, 1]),
         weight: Some(255),
+        parent: Some(7),
         tag: Some("audit".to_string()),
     };
     c.open("example.com", 443, opts).unwrap();
@@ -1199,8 +1201,15 @@ fn connect_options_round_trip_with_their_lengths() {
         vec![
             (0x01, vec![127, 0, 0, 1]),
             (0x02, vec![255]),
+            // §4.2: the parent is a varint inside the option.
+            (0x03, vec![7]),
             (0x04, vec![5, b'a', b'u', b'd', b'i', b't']),
         ]
+    );
+    assert_eq!(
+        parse_connect(&f[0].3).map(|c| c.parent()),
+        Ok(Some(7)),
+        "a parent survives the wire and reads back as a stream id"
     );
 }
 

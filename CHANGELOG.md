@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+A new export and a new option field. The export count goes from 23 to 24; no
+frame, field, vector or capability value changes, and every existing export
+behaves exactly as it did.
+
+### Added
+
+- **`parent` on `ConnectOpts`, and `waf_open_ex` to reach it from a host.**
+  Draft 01 §4.2 defines the `parent` CONNECT option as the stream this one waits
+  behind, and draft 02 §3.5 makes a relay honour it once it advertises
+  `priority = 1`. The crate decoded neither and dropped the option: a host could
+  set `weight` and had no way to name a parent. `ConnectOpts` now carries
+  `parent: Option<u32>`, `Connect::parent()` reads it back, and `waf_open_ex`
+  takes a weight and a parent (0 for none) so a host that only speaks the C ABI
+  can ask for both. `waf_open` keeps its signature and its behaviour.
+
 ## 1.5.1 — 2026-12-16
 
 One fix and nothing else. No frame, field, vector, capability value or `waf_*`
