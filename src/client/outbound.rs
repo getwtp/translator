@@ -130,8 +130,10 @@ impl Client {
     }
 
     /// Answers a read on a stream that has already left the table: the end once,
-    /// then the id is simply unknown.
+    /// then the id is simply unknown. The one answer is what the readiness event
+    /// was about, so the stream leaves the ready set with it.
     fn read_finished(&mut self, id: StreamId) -> Result<usize> {
+        self.session.unmark_readable(id);
         match self.session.take_finished(id) {
             Some(None) => Ok(0),
             Some(Some(c)) => Err(Error::new(c, "stream reset")),
@@ -184,12 +186,23 @@ impl Client {
     /// Retires a stream: its slot in the table, its receive buffer, and the share
     /// of the carrier window that buffer was holding. `code` is how it ended, for
     /// the one read that still gets an answer.
+    ///
+    /// A stream whose end of stream has not been read yet leaves that answer
+    /// behind as a readiness event, because a host that reads only when polled
+    /// learns about the end the same way it learns about bytes. Without it, the
+    /// last event on a half-closed stream — the peer's `FIN` — retires the
+    /// stream silently and that host waits forever on a stream that has already
+    /// ended (translator#31).
     pub(crate) fn finish(&mut self, id: StreamId, code: Option<u16>) {
         let Some(mut s) = self.session.remove(id) else {
             return;
         };
         let discarded = s.discard();
+        let end_undelivered = code.is_none() && s.fin_recv && !s.eof_seen;
         self.session.retire(id, code);
+        if end_undelivered {
+            self.session.mark_readable(id);
+        }
         self.release_credit(s.carrier, discarded);
     }
 

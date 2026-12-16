@@ -194,8 +194,11 @@ impl Session {
         self.events.unmark_readable(id);
         if self.finished.len() >= self.cap {
             // Oldest first: the answer a host is about to ask for is the one for
-            // the stream that just ended.
-            self.finished.pop_first();
+            // the stream that just ended. The evicted id loses its readiness with
+            // its answer, so a poll never names a stream a read cannot answer.
+            if let Some((stale, _)) = self.finished.pop_first() {
+                self.events.unmark_readable(stale);
+            }
         }
         self.finished.insert(id, code);
     }

@@ -714,6 +714,68 @@ mod tests {
     }
 
     #[test]
+    fn a_half_closed_stream_reaches_the_host_as_an_end_of_stream() {
+        // translator#31 through the ABI: the host writes a request, sends its
+        // `FIN`, and then waits for the poll to tell it there is more. The peer's
+        // `FIN` is the last event and completes the stream, so the poll must name
+        // the stream and the read must answer end of stream — once.
+        let handle = new_client();
+        let id = open(handle);
+        let mut out = [0u8; 128];
+        unsafe { waf_take_output(handle, out.as_mut_ptr(), out.len()) };
+
+        assert_eq!(
+            unsafe { waf_write(handle, id as u32, b"GET /".as_ptr(), 5) },
+            5
+        );
+        assert_eq!(waf_fin(handle, id as u32), 0);
+        unsafe { waf_take_output(handle, out.as_mut_ptr(), out.len()) };
+
+        feed(handle, &data(id as u32, b"bye"));
+        let mut ids = [0u8; 4];
+        assert_eq!(
+            unsafe { waf_poll(handle, ids.as_mut_ptr(), ids.len()) },
+            1,
+            "the bytes are ready"
+        );
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            unsafe { waf_read(handle, id as u32, buf.as_mut_ptr(), buf.len()) },
+            3
+        );
+
+        let mut msg = Vec::new();
+        frame::put_frame(&mut msg, frame::FIN, 0, id as u32, &[]);
+        feed(handle, &msg);
+
+        assert_eq!(
+            unsafe { waf_poll(handle, ids.as_mut_ptr(), ids.len()) },
+            1,
+            "the end of stream is the news the host is waiting for"
+        );
+        assert_eq!(
+            u32::from_le_bytes([ids[0], ids[1], ids[2], ids[3]]),
+            id as u32
+        );
+        assert_eq!(
+            unsafe { waf_read(handle, id as u32, buf.as_mut_ptr(), buf.len()) },
+            0,
+            "and the read answers it"
+        );
+        assert_eq!(
+            unsafe { waf_poll(handle, ids.as_mut_ptr(), ids.len()) },
+            0,
+            "reported exactly once"
+        );
+        assert_eq!(
+            unsafe { waf_read(handle, id as u32, buf.as_mut_ptr(), buf.len()) },
+            -(code::INVALID_STREAM as i32),
+            "the id is answered once and is then unknown"
+        );
+        waf_client_free(handle);
+    }
+
+    #[test]
     fn a_host_drives_a_stream_end_to_end_through_the_exports() {
         let handle = new_client();
         assert_eq!(waf_ready(handle), 1, "the handshake is done");
