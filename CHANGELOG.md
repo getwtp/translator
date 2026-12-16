@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+Audit findings in the data path, all of them cases where a v1 client did
+something the peer can only read as a protocol violation.
+
+### Added
+
+- `waf_pending_output_len`: bytes of frames waiting for `waf_take_output`, so a
+  host can size its buffer for whole frames. Additive; nothing declared before
+  changes.
+
+### Fixed
+
+- An inbound `DATAGRAM` is answered with `RESET`/`BLOCKED_BY_POLICY` and the
+  connection survives (§2.2, §16). It used to be recorded locally only: nothing
+  on the wire, and the stream stayed open for later `DATA`.
+- `waf_take_output` copies whole frames and stops at a frame boundary. One
+  64 KiB write is a 65542-byte queue, so the old copy against a 65536-byte
+  buffer left a half frame — a frame spanning two carrier messages, which §2
+  forbids.
+- A `WINDOW` increment that would take a stream's window past 2^31-1 resets that
+  stream with `FLOW_CONTROL_ERROR` (§7) instead of growing the window.
+- `fin()` on a stream the peer reset — explicitly or implicitly by `GOAWAY` —
+  returns that reset's code and sends nothing. 1.2.0 already retired reset
+  streams, which fixed this as a side effect; the audit's reproduction,
+  `05 00 01 00` on a reset id, is now a regression test.
+
 ## 1.2.0 — 2026-12-15
 
 A minor release because the ABI gained six symbols, not because anything on the

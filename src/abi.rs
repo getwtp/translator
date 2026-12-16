@@ -9,23 +9,29 @@
 //! use wtp::abi::*;
 //!
 //! # unsafe {
-//! let cap = waf_alloc(65536);                 // buffer inside WASM
 //! let h = waf_client_new(256, 262144, 8388608, 65536, std::ptr::null(), 0);
-//! let input = waf_alloc(4096);                // a carrier message arrives
+//! let input = waf_alloc(4096);             // a carrier message arrives
 //! let input_len = 4096;
 //! waf_on_bytes(h, input, input_len);
-//! let n = waf_take_output(h, cap, 65536);     // send memory[cap..cap+n]
-//! let count = waf_poll(h, cap, 256);          // ready stream ids, u32 each
-//! let n = waf_take_closed(h, cap, 96);        // 6-byte records: stream, code
-//! let n = waf_take_resolved(h, cap, 512);     // id, status, then addresses
-//! let n = waf_peer_error(h, 0, cap, 512);     // why the connection ended
+//! // One carrier message may not split a frame, so size the buffer from the
+//! // queue: a shorter buffer copies nothing rather than half a frame.
+//! let len = waf_pending_output_len(h) as usize;
+//! let out = waf_alloc(len);
+//! let n = waf_take_output(h, out, len);    // send memory[out..out+n]
+//! waf_dealloc(out, len);
+//! let cap = waf_alloc(65536);              // buffer inside WASM
+//! let count = waf_poll(h, cap, 256);       // ready stream ids, u32 each
+//! let n = waf_take_closed(h, cap, 96);     // 6-byte records: stream, code
+//! let n = waf_take_resolved(h, cap, 512);  // id, status, then addresses
+//! let n = waf_peer_error(h, 0, cap, 512);  // why the connection ended
 //! # let _ = (n, count);
 //! # }
 //! ```
 //!
 //! Each of the three is taken separately and leftovers stay queued, so a host
-//! never loses an answer to a buffer that was too small: `waf_readable_pending`,
-//! `waf_closed_pending` and `waf_resolved_len` size the buffer first.
+//! never loses an answer to a buffer that was too small: `waf_pending_output_len`,
+//! `waf_readable_pending`, `waf_closed_pending` and `waf_resolved_len` size the
+//! buffer first.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -240,7 +246,10 @@ pub unsafe extern "C" fn waf_resolve(handle: u32, ptr: *const u8, len: usize) ->
     }
 }
 
-/// Copies pending frames into `dst`. Returns the count; leftovers stay queued.
+/// Copies pending frames into `dst`, stopping at a frame boundary. §2 forbids a
+/// frame spanning two carrier messages, so a buffer too small for the next whole
+/// frame copies nothing and that frame stays queued. Returns the count; size the
+/// buffer from `waf_pending_output_len`.
 ///
 /// # Safety
 /// `dst`/`cap` must describe a writable buffer.
@@ -251,6 +260,13 @@ pub unsafe extern "C" fn waf_take_output(handle: u32, dst: *mut u8, cap: usize) 
         None => INVALID,
         Some(n) => n as i32,
     }
+}
+
+/// Bytes of frames waiting for `waf_take_output`, so a host can size its buffer
+/// for whole frames.
+#[no_mangle]
+pub extern "C" fn waf_pending_output_len(handle: u32) -> i32 {
+    with(handle, |c| c.pending_output_len() as i32).unwrap_or(INVALID)
 }
 
 /// Writes readable stream ids as `u32` into `dst`. Returns how many. Readiness
@@ -496,6 +512,58 @@ mod tests {
         let mut msg = Vec::new();
         frame::put_frame(&mut msg, frame::DATA, 0, id, payload);
         msg
+    }
+
+    #[test]
+    fn a_take_output_never_ends_mid_frame() {
+        // translator#9, §2: "A frame MUST NOT span two carrier messages." A
+        // 64 KiB write is one DATA frame of 65536 payload bytes plus its
+        // header, which is more than the 65536-byte buffer the host example
+        // used to allocate.
+        let handle = new_client();
+        let id = open(handle);
+
+        let mut buf = vec![0u8; 65536];
+        assert!(unsafe { waf_take_output(handle, buf.as_mut_ptr(), buf.len()) } > 0);
+        assert_eq!(
+            waf_pending_output_len(handle),
+            0,
+            "the preface and HELLO fit whole"
+        );
+
+        let data = vec![0xab; 65536];
+        assert_eq!(
+            unsafe { waf_write(handle, id as u32, data.as_ptr(), data.len()) },
+            65536
+        );
+
+        let queued = waf_pending_output_len(handle) as usize;
+        assert!(queued > 65536, "a header rides in front of the payload");
+
+        let mut small = vec![0u8; 65536];
+        assert_eq!(
+            unsafe { waf_take_output(handle, small.as_mut_ptr(), small.len()) },
+            0,
+            "a frame is never split across messages"
+        );
+        assert_eq!(
+            waf_pending_output_len(handle) as usize,
+            queued,
+            "and nothing was taken"
+        );
+
+        let mut whole = vec![0u8; queued];
+        let n = unsafe { waf_take_output(handle, whole.as_mut_ptr(), whole.len()) } as usize;
+        assert_eq!(n, queued);
+        let (f, used) = frame::parse_frame(&whole[..n], 1 << 20)
+            .unwrap()
+            .expect("one whole frame");
+        assert_eq!(used, n, "the take ends exactly at the frame boundary");
+        assert_eq!(f.kind, frame::DATA);
+        assert_eq!(f.stream, id as u32);
+        assert_eq!(f.payload.len(), 65536);
+        assert_eq!(waf_pending_output_len(handle), 0);
+        waf_client_free(handle);
     }
 
     #[test]

@@ -242,14 +242,36 @@ impl Client {
         std::mem::take(&mut self.out)
     }
 
-    /// Copies queued frames into `dst`, keeping whatever does not fit. This is
-    /// how a C host reads output without the core handing out pointers into its
-    /// own buffer.
+    /// Copies queued frames into `dst`, stopping at a frame boundary: §2 says a
+    /// frame must not span two carrier messages, so a buffer too small for the
+    /// next whole frame copies nothing and that frame stays queued. Size `dst`
+    /// from [`Client::pending_output_len`], which the ABI exports as
+    /// `waf_pending_output_len`.
     pub fn drain_output(&mut self, dst: &mut [u8]) -> usize {
-        let n = dst.len().min(self.out.len());
-        dst[..n].copy_from_slice(&self.out[..n]);
-        self.out.drain(..n);
-        n
+        let mut from = 0;
+        if self.out.starts_with(frame::PREFACE) {
+            // The preface is not a frame, but it is one unit: half of it is not
+            // a preface either.
+            if dst.len() < frame::PREFACE.len() {
+                return 0;
+            }
+            dst[..frame::PREFACE.len()].copy_from_slice(frame::PREFACE);
+            from = frame::PREFACE.len();
+        }
+        let mut written = from;
+        while from < self.out.len() {
+            let Ok(Some((_, used))) = frame::parse_frame(&self.out[from..], usize::MAX) else {
+                break;
+            };
+            if written + used > dst.len() {
+                break;
+            }
+            dst[written..written + used].copy_from_slice(&self.out[from..from + used]);
+            written += used;
+            from += used;
+        }
+        self.out.drain(..from);
+        written
     }
 
     /// Frames waiting to be sent. Lets a host size its buffer.
@@ -378,7 +400,9 @@ impl Client {
     }
 
     /// Why a stream is no longer writable: the code it was reset with, or a
-    /// plain close, or nothing at all if the id was never opened.
+    /// plain close, or nothing at all if the id was never opened. Every call
+    /// that would reference the id goes through here, `fin` included: §4.4
+    /// says no frame may reference a stream after `RESET`.
     fn ended_error(&self, id: StreamId) -> Error {
         match self.finished.get(&id) {
             Some(Some(c)) => Error::new(*c, "stream reset"),
@@ -485,6 +509,9 @@ impl Client {
         }
     }
 
+    /// Half-closes the stream. A stream that has already ended — `RESET` from
+    /// either side, or a clean close — is refused here rather than answered
+    /// with a `FIN` on an id the peer has retired (§4.4, §6).
     pub fn fin(&mut self, id: StreamId) -> Result<()> {
         let Some(s) = self.streams.get_mut(&id) else {
             return Err(self.ended_error(id));
@@ -506,12 +533,19 @@ impl Client {
         if !self.streams.contains_key(&id) {
             return Err(self.ended_error(id));
         }
+        self.refuse_stream(id, code);
+        Ok(())
+    }
+
+    /// Ends a stream we will not serve, with the code §2.2 or §7 names for it:
+    /// retired locally, `RESET` on the wire, and reported to the host. §4.4
+    /// makes that the last frame the id ever carries.
+    pub(crate) fn refuse_stream(&mut self, id: StreamId, code: u16) {
         self.finish(id, Some(code));
         self.record_stream_error(id, PeerError::new(code, ""));
         let payload = messages::reset_payload(code);
         frame::put_frame(&mut self.out, frame::RESET, 0, id, &payload);
         self.push_closed(id, code);
-        Ok(())
     }
 
     pub fn resolve(&mut self, host: &str) -> Result<u32> {
