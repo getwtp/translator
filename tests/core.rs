@@ -550,6 +550,49 @@ fn an_inbound_datagram_is_answered_with_reset_and_the_connection_survives() {
 }
 
 #[test]
+fn fin_on_a_stream_the_peer_reset_is_refused_and_emits_nothing() {
+    // translator#5, §4.4: "After `RESET`, no further frames may reference that
+    // stream id, and the id MUST NOT be reused." §6: a reset stream is closed
+    // and silent. A FIN on one used to go out; it must be an error instead.
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    c.on_bytes(&reset_frame(id, code::DEST_REFUSED)).unwrap();
+    c.take_output();
+
+    let err = c.fin(id).unwrap_err();
+    assert_eq!(err.code, code::DEST_REFUSED, "the reset's own code");
+    assert!(
+        c.take_output().is_empty(),
+        "no frame may reference the id after RESET"
+    );
+}
+
+#[test]
+fn fin_on_a_stream_goaway_implicitly_reset_is_refused_too() {
+    // §4.7: a GOAWAY resets every stream above last_stream, which is exactly
+    // when an application tears down everything it holds and calls fin().
+    let mut c = ready(4096, 65536);
+    let id = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    let mut payload = Vec::new();
+    frame::put_varint(&mut payload, 0);
+    frame::put_u16(&mut payload, code::THROTTLED);
+    payload.push(0);
+    c.on_bytes(&one(frame::GOAWAY, 0, 0, &payload)).unwrap();
+    c.take_output();
+
+    let err = c.fin(id).unwrap_err();
+    assert_eq!(err.code, code::THROTTLED);
+    assert!(
+        c.take_output().is_empty(),
+        "a draining connection stays quiet"
+    );
+}
+
+#[test]
 fn reset_streams_release_their_slot() {
     // The other half of translator#1: a stream the peer reset is closed and
     // silent (§6), so it must not hold a slot either.

@@ -296,7 +296,9 @@ impl Client {
     }
 
     /// Why a stream is no longer writable: the code it was reset with, or a
-    /// plain close, or nothing at all if the id was never opened.
+    /// plain close, or nothing at all if the id was never opened. Every call
+    /// that would reference the id goes through here, `fin` included: §4.4
+    /// says no frame may reference a stream after `RESET`.
     fn ended_error(&self, id: StreamId) -> Error {
         match self.finished.get(&id) {
             Some(Some(c)) => Error::new(*c, "stream reset"),
@@ -403,6 +405,9 @@ impl Client {
         }
     }
 
+    /// Half-closes the stream. A stream that has already ended — `RESET` from
+    /// either side, or a clean close — is refused here rather than answered
+    /// with a `FIN` on an id the peer has retired (§4.4, §6).
     pub fn fin(&mut self, id: StreamId) -> Result<()> {
         let Some(s) = self.streams.get_mut(&id) else {
             return Err(self.ended_error(id));
