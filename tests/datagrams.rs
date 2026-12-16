@@ -10,8 +10,15 @@ mod common;
 
 use common::*;
 use wtp::wire::caps::{self, Cap};
-use wtp::wire::connect;
+use wtp::wire::{connect, hello};
 use wtp::{code, frame, Client, Config, ConnectOpts};
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+        .collect()
+}
 
 fn datagram_client() -> Client {
     let cfg = Config {
@@ -32,17 +39,34 @@ fn datagram_frame(id: u32, payload: &[u8]) -> Vec<u8> {
     one(frame::DATAGRAM, 0, id, payload)
 }
 
+/// The carrier values a caps list advertises, one per repeated entry (§3.5).
+/// An entry with more than one byte in its value is the packing defect: a relay
+/// reads exactly one value per entry and would see only the first.
+fn carrier_values(caps: &[Cap]) -> Vec<u8> {
+    caps.iter()
+        .filter(|c| c.id == caps::CARRIER)
+        .map(|c| {
+            assert_eq!(
+                c.value.len(),
+                1,
+                "§3.5: repeat the entry once per value, never pack them"
+            );
+            c.value[0]
+        })
+        .collect()
+}
+
 #[test]
 fn the_offer_names_a_carrier_that_can_lose_a_datagram() {
     let (version, _session, caps) = offer(&mut datagram_client());
     assert_eq!(version, 2, "datagrams are a version-2 capability");
-    let carrier = caps
-        .iter()
-        .find(|c| c.id == caps::CARRIER)
-        .expect("the offer names its carriers");
-    assert!(carrier.value.contains(&caps::CARRIER_WEBTRANSPORT));
-    assert!(
-        carrier.value.contains(&caps::CARRIER_WEBTRANSPORT_DATAGRAM),
+    assert_eq!(
+        carrier_values(&caps),
+        vec![
+            caps::CARRIER_WS,
+            caps::CARRIER_WEBTRANSPORT,
+            caps::CARRIER_WEBTRANSPORT_DATAGRAM
+        ],
         "value 4 is what makes the carrier's own loss meaningful (§3.5.1)"
     );
     let reliability = caps
@@ -50,6 +74,173 @@ fn the_offer_names_a_carrier_that_can_lose_a_datagram() {
         .find(|c| c.id == caps::DATAGRAM_RELIABILITY)
         .expect("the offer names a datagram reliability");
     assert_eq!(reliability.value, vec![0], "§3.5.2: best effort");
+}
+
+#[test]
+fn every_carrier_value_is_its_own_entry_in_both_encodings() {
+    // §3.5: the value list "may repeat. Repeat the entry once per value", and a
+    // relay reads one value per entry. The version-offering HELLO is v1-encoded;
+    // the carrier that attaches after the session settles is v2-encoded (§3.4).
+    let mut c = datagram_client();
+    let (_version, _session, v1) = offer(&mut c);
+    let entries: Vec<(u8, bool, Vec<u8>)> = v1
+        .iter()
+        .map(|c| (c.id, c.required, c.value.clone()))
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            (caps::CARRIER, false, vec![caps::CARRIER_WS]),
+            (caps::CARRIER, false, vec![caps::CARRIER_WEBTRANSPORT]),
+            (
+                caps::CARRIER,
+                false,
+                vec![caps::CARRIER_WEBTRANSPORT_DATAGRAM]
+            ),
+            (caps::PRIORITY, false, vec![1]),
+            (caps::DATAGRAM_RELIABILITY, false, vec![0]),
+        ],
+        "the v1 offer: one carrier value per entry, priority and reliability intact"
+    );
+
+    c.on_bytes(&v2_relay(b"tok-1", &[], 65_536)).unwrap();
+    let second = c.attach_datagram().unwrap();
+    let (_version, _session, v2) = carrier_offer(&mut c, second);
+    assert_eq!(
+        v2.iter()
+            .map(|c| (c.id, c.required, c.value.clone()))
+            .collect::<Vec<_>>(),
+        entries,
+        "the v2 attach repeats the same entries, flags byte and all"
+    );
+}
+
+#[test]
+fn the_hand_off_hello_block_carries_three_carrier_values_in_one_entry() {
+    // WAYF-60's repro, frame for frame: the client's first send as it went on the
+    // wire with the packing defect. Its caps block was
+    // `0b 0103010304030101020100`: 11 bytes holding one `carrier` entry whose
+    // value was `01 03 04`. Decoded with the v1 encoding a version-offering
+    // HELLO uses, the three carrier values are all there — the defect is the
+    // entry's width, which is what a relay reads one value from.
+    let wire = hex(concat!(
+        "574641522f310d0a01000023020000000000010000000004000000800000000100b004",
+        "0b0103010304030101020100"
+    ));
+    let sent = frames(&wire);
+    assert_eq!(sent.len(), 1, "the preface and one HELLO");
+    assert_eq!(sent[0].0, frame::HELLO);
+    let decoded = hello::decode(&sent[0].3, caps::Encoding::V1).unwrap();
+
+    let carrier_entries: Vec<&Cap> = decoded
+        .caps
+        .iter()
+        .filter(|c| c.id == caps::CARRIER)
+        .collect();
+    assert_eq!(carrier_entries.len(), 1, "the defect: one packed entry");
+    assert_eq!(
+        carrier_entries[0].value,
+        vec![
+            caps::CARRIER_WS,
+            caps::CARRIER_WEBTRANSPORT,
+            caps::CARRIER_WEBTRANSPORT_DATAGRAM
+        ],
+        "and it carries all three values"
+    );
+    // The value list is three carriers; §3.5 wants one entry per value, which is
+    // what the client in this crate now writes (asserted above, in both
+    // encodings).
+    assert_eq!(carrier_entries[0].value.len(), 3);
+    assert_eq!(
+        decoded
+            .caps
+            .iter()
+            .map(|c| (c.id, c.required, c.value.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (caps::CARRIER, false, vec![1, 3, 4]),
+            (caps::PRIORITY, false, vec![1]),
+            (caps::DATAGRAM_RELIABILITY, false, vec![0]),
+        ],
+        "three caps entries; priority and reliability were never the problem"
+    );
+}
+
+/// Posthouse's `negotiate::advertised_carriers` (`getwtp/posthouse`,
+/// `src/negotiate.rs:141`), byte for byte: an entry contributes its value only
+/// when the entry holds exactly one, and repeats union. `session::join`
+/// (`src/session/mod.rs:321`) refuses a `HELLO` whose own transport is not in
+/// that union, which is §3.5.1: "the carrier a `HELLO` arrives on MUST be in the
+/// list its sender advertises."
+fn relay_advertised_carriers(caps: &[Cap]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for entry in caps {
+        if entry.id == caps::CARRIER && entry.value.len() == 1 && !out.contains(&entry.value[0]) {
+            out.push(entry.value[0]);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn relay_accepts(caps: &[Cap], kind: u8) -> bool {
+    relay_advertised_carriers(caps).contains(&kind)
+}
+
+#[test]
+fn the_relay_accepts_our_repeated_entries_and_refuses_the_packed_one() {
+    // What this crate sends, read the way posthouse reads it: every carrier a
+    // client may attach or be served on is in the union.
+    let mut c = datagram_client();
+    let (_version, _session, caps) = offer(&mut c);
+    assert_eq!(
+        relay_advertised_carriers(&caps),
+        vec![
+            caps::CARRIER_WS,
+            caps::CARRIER_WEBTRANSPORT,
+            caps::CARRIER_WEBTRANSPORT_DATAGRAM
+        ]
+    );
+    for kind in [
+        caps::CARRIER_WS,
+        caps::CARRIER_WEBTRANSPORT,
+        caps::CARRIER_WEBTRANSPORT_DATAGRAM,
+    ] {
+        assert!(relay_accepts(&caps, kind), "carrier {kind} is refused");
+    }
+
+    // The old packing, as the hand-off's wire carried it: one entry whose value
+    // is three bytes. Posthouse reads one value per entry and this entry holds
+    // none it can read, so every attach is refused — the WebTransport attach the
+    // hand-off saw ("webtransport is not in the offered carriers") and the
+    // WebSocket handshake alike.
+    let packed = vec![
+        Cap::new(
+            caps::CARRIER,
+            false,
+            &[
+                caps::CARRIER_WS,
+                caps::CARRIER_WEBTRANSPORT,
+                caps::CARRIER_WEBTRANSPORT_DATAGRAM,
+            ],
+        ),
+        Cap::new(caps::PRIORITY, false, &[1]),
+        Cap::new(caps::DATAGRAM_RELIABILITY, false, &[0]),
+    ];
+    assert!(
+        relay_advertised_carriers(&packed).is_empty(),
+        "a packed value is not a carrier posthouse can read"
+    );
+    for kind in [
+        caps::CARRIER_WS,
+        caps::CARRIER_WEBTRANSPORT,
+        caps::CARRIER_WEBTRANSPORT_DATAGRAM,
+    ] {
+        assert!(
+            !relay_accepts(&packed, kind),
+            "carrier {kind} must be refused from the packed form"
+        );
+    }
 }
 
 #[test]
@@ -246,8 +437,9 @@ fn a_reliable_carrier_can_be_asked_for_outright() {
     let second = c.attach_datagram().unwrap();
     let (_version, _session, caps) = carrier_offer(&mut c, second);
     let carrier: &Cap = caps.iter().find(|c| c.id == caps::CARRIER).unwrap();
+    assert_eq!(carrier.value, vec![caps::CARRIER_WS]);
     assert!(
-        carrier.value.contains(&caps::CARRIER_WEBTRANSPORT_DATAGRAM),
+        carrier_values(&caps).contains(&caps::CARRIER_WEBTRANSPORT_DATAGRAM),
         "the attached carrier says it can carry datagrams"
     );
     assert!(caps.iter().any(|c| c.id == caps::DATAGRAM_RELIABILITY));
