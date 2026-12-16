@@ -10,6 +10,14 @@
   ceiling but only names a stream `RESET` as the remedy, and stream 0 is not a
   stream; draft 02 §9.3 rules the fault connection scoped. Landing exactly on
   the limit stays legal.
+- `DATA` or `FIN` for a stream that has already ended — reset by either side,
+  cleanly closed, or implicitly reset by `GOAWAY` — is a stream fault rather
+  than an error out of `on_bytes`: the bytes are discarded, the credit they took
+  on arrival returns to the session window so the peer's window refills, and
+  nothing answers them, in particular not a second `RESET` (draft 02 §10.2,
+  draft 01 §4.4 and §6). A peer that kept writing into a reset stream used to
+  drive the host's `on_bytes` return negative, which a host reads as a
+  connection failure, and its credit was never handed back.
 
 ## 1.3.0 — 2026-12-15
 
