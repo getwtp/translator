@@ -12,7 +12,9 @@
   `PROTOCOL_VIOLATION`, so no translator-built client — the browser path
   included — could attach a WebTransport carrier. `client_caps` now emits one
   entry per value, in both caps encodings. Priority and datagram-reliability are
-  unchanged.
+  unchanged. Every capability this crate writes goes through `Cap::new` and the
+  rest carry a single byte each, so no other field packs multiple values into
+  one entry.
 
 ## 1.7.0 — 2026-12-16
 

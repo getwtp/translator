@@ -15,7 +15,7 @@ use wtp::{frame, Client, Config, ConnectOpts};
 // SHA-256 of `spec/vectors.json` at the commit this copy was taken from, as
 // the contract repository stores it. Bumped only in the commit that re-vendors
 // the file, never to make a failing test green.
-const VENDORED_SHA256: &str = "380040d2b3a7c118e0f2c295fc58a19518ff33c0e933364e9f5a5d973ce4b8bf";
+const VENDORED_SHA256: &str = "84b64564dd0107f1c4299b627021ebb9602fbca6cceb3719fc98033eddee6673";
 
 fn load() -> Value {
     serde_json::from_str(include_str!("vectors.json")).expect("parse vectors")
@@ -489,6 +489,70 @@ fn v2_caps_vectors_pin_the_flags_byte() {
             );
         }
     }
+}
+
+#[test]
+fn the_repeat_rule_vector_is_what_the_client_offers() {
+    // §3.5: `carrier`'s value list "may repeat. Repeat the entry once per
+    // value." The vector is decode-first — these bytes decode to three
+    // `carrier` entries of one value each — and the client's own
+    // version-offering `HELLO` has to be able to write them: before #38
+    // `client_caps` packed all three values into one entry, which decodes to a
+    // single entry whose value is `01 03 04`, so this is the assertion that
+    // would have caught it.
+    let v = load();
+    let entry = v["v2"]["caps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "caps-repeat-carrier-per-value")
+        .expect("the repeat-rule vector");
+    let encoding = match entry["encoding"].as_u64().unwrap() {
+        2 => caps::Encoding::V2,
+        1 => caps::Encoding::V1,
+        other => panic!("the repeat-rule vector: unknown caps encoding {other}"),
+    };
+    let want: Vec<(u8, bool, Vec<u8>)> = entry["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                u64_of(e, "id") as u8,
+                e["required"].as_bool().unwrap(),
+                hex(e["valueHex"].as_str().unwrap()),
+            )
+        })
+        .collect();
+    let decoded = caps::decode(&hex(entry["hex"].as_str().unwrap()), encoding).unwrap();
+    let got: Vec<(u8, bool, Vec<u8>)> = decoded
+        .iter()
+        .map(|c| (c.id, c.required, c.value.clone()))
+        .collect();
+    assert_eq!(got, want, "the repeats decode as the vector lists them");
+
+    let mut c = Client::new(Config {
+        datagrams: true,
+        ..Config::default()
+    });
+    let sent = frames_of(&c.take_output());
+    assert_eq!(sent.len(), 1, "the preface and one HELLO");
+    let offer = hello::decode(&sent[0].3, caps::Encoding::V1).unwrap();
+    let offered: Vec<(u8, bool, Vec<u8>)> = offer
+        .caps
+        .iter()
+        .filter(|c| c.id == caps::CARRIER)
+        .map(|c| (c.id, c.required, c.value.clone()))
+        .collect();
+    let expected: Vec<(u8, bool, Vec<u8>)> = want
+        .iter()
+        .filter(|c| c.0 == caps::CARRIER)
+        .cloned()
+        .collect();
+    assert_eq!(
+        offered, expected,
+        "§3.5: the offer carries each carrier value in its own entry"
+    );
 }
 
 #[test]
