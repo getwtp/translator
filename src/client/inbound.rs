@@ -1,8 +1,8 @@
 use crate::frame;
 use crate::{code, Error, Result, VERSION};
 
-use super::messages::{parse_hello, parse_resolved, PeerHello};
-use super::{Client, StreamId};
+use super::messages::{parse_hello, parse_reason, parse_resolved, PeerHello};
+use super::{Client, PeerError, StreamId};
 
 /// A decoded frame, owned so the caller can mutate the client while handling it.
 struct Inbound {
@@ -77,7 +77,8 @@ impl Client {
             frame::GOAWAY => {
                 let (last_stream, mut o) = frame::get_varint(payload)?;
                 let c = frame::get_u16(payload, &mut o)?;
-                self.conn_error = Some(c);
+                let why = PeerError::parse(c, parse_reason(payload, o));
+                self.conn_error = Some(why.clone());
                 // Streams above `last_stream` were never processed by the peer.
                 // The spec makes them implicitly reset here, so an application
                 // holding one learns through read or write rather than waiting.
@@ -92,13 +93,15 @@ impl Client {
                     // be read, so the session window gets them back.
                     self.finish(id, Some(c));
                     self.push_closed(id, c);
+                    // The GOAWAY *is* the reset these streams got, reason included.
+                    self.record_stream_error(id, why.clone());
                 }
                 Ok(())
             }
             frame::ERROR => {
                 let mut o = 0usize;
                 let c = frame::get_u16(payload, &mut o)?;
-                self.conn_error = Some(c);
+                self.conn_error = Some(PeerError::parse(c, parse_reason(payload, o)));
                 Ok(())
             }
             frame::RESOLVED => {
@@ -122,7 +125,7 @@ impl Client {
     fn on_hello(&mut self, payload: &[u8]) -> Result<()> {
         let peer: PeerHello = parse_hello(payload)?;
         if peer.version < VERSION {
-            self.conn_error = Some(code::UNSUPPORTED_VERSION);
+            self.conn_error = Some(PeerError::new(code::UNSUPPORTED_VERSION, ""));
             return Err(Error::new(
                 code::UNSUPPORTED_VERSION,
                 "the relay speaks an older version",
@@ -220,10 +223,14 @@ impl Client {
     fn on_reset(&mut self, id: StreamId, payload: &[u8]) -> Result<()> {
         let mut o = 0usize;
         let c = frame::get_u16(payload, &mut o)?;
+        // §4.4's reason is the only place a code explains itself, and §11 puts
+        // the retry hint in it: keep both for the host, not just the number.
+        let why = PeerError::parse(c, parse_reason(payload, o));
         // §4.4 discards whatever the stream buffered; the credit for it goes back
         // to the session window here rather than never.
         self.finish(id, Some(c));
         self.push_closed(id, c);
+        self.record_stream_error(id, why);
         Ok(())
     }
 }

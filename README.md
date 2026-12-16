@@ -18,12 +18,13 @@ and `spec/vectors.json`. This crate **vendors** that file as `tests/vectors.json
 reads it with `include_str!`, because a published crate cannot reach outside its
 own directory.
 
-The vendored copy is not a second source of truth: the contract repository runs a
-parity check on every push, comparing this crate's copy at the pinned tag with
-`spec/vectors.json` byte for byte, and the test
-`the_vendored_vectors_are_the_contract` enforces the same thing whenever both
-copies are present. If they ever disagree, the vectors are right and this copy is
-stale.
+The vendored copy is not a second source of truth. `tests/vectors.rs` records
+the SHA-256 of `spec/vectors.json` at the commit this copy was taken from, as
+`VENDORED_SHA256`, and `the_vendored_vectors_are_the_pinned_contract` fails when
+the file no longer matches it — so drift is a red test here, in this repository
+alone. Where both copies are present, as in the contract repository,
+`the_vendored_vectors_are_the_contract` also compares them directly. If they ever
+disagree, the vectors are right and this copy is stale.
 
 ## The ABI
 
