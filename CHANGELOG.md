@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+## 1.7.0 — 2026-12-16
+
+Datagrams reachable from a host. No frame, field, vector or capability value
+changes, and a host that creates its client exactly as before sends the same
+bytes and sees the same behaviour: the datagram offer is off until it asks for
+it. The export count goes from 24 to 29.
+
+### Added
+
+- **UDP associations.** `Config::datagrams` makes a client offer
+  `webtransport-datagram` and `datagram-reliability` (§3.5.1) and accept
+  `DATAGRAM` frames; `Client::open_udp` and `open_udp_on` send a `CONNECT` with
+  `proto = 2` (§6.5) and pin the association to that carrier for life;
+  `Client::attach_datagram` attaches a further carrier that carries them. A
+  datagram that arrives on a carrier which offered none, or for a stream that is
+  a byte stream, is refused with `BLOCKED_BY_POLICY` and `PROTOCOL_VIOLATION` on
+  the named stream, exactly as §5.3 asks, and the session survives.
+- **Datagrams, in both directions.** `Client::write_datagram` answers whether the
+  datagram went out — `false` is §5.2's loss and never an error, whether the
+  peer's limit or the carrier's is what it exceeded. `Client::read_datagram`
+  gives one datagram's length and copies it only when the host's buffer holds
+  all of it, so a boundary is never split; `Client::datagram_len` and
+  `Client::datagram_pending` let a host size that buffer first.
+- **Five ABI exports.** `waf_client_new_flags` (bit 0 asks for datagrams),
+  `waf_open_udp`, `waf_send_datagram`, `waf_datagram_len` and
+  `waf_recv_datagram`. `waf_client_new` keeps its signature and now calls the
+  flagged constructor with a zero flags word, so every existing host is
+  unchanged.
+
+### Not in this release
+
+- The browser's JS face and the C header in the contract repository do not name
+  the new exports yet: that is the pin bump that follows a release, not part of
+  it.
+- No relay-side work. The relay has carried associations since wayfarer#71;
+  this release is what lets a host enter one.
+
 ## 1.6.0 — 2026-12-16
 
 A new export and a new option field. The export count goes from 23 to 24; no
