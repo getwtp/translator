@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 1.8.0 — 2026-12-16
+
+A wire artifact and a client fix. No frame, field or capability value changes,
+and the export count stays at 29: the contract adds the
+`caps-repeat-carrier-per-value` vector, and a client that asks for datagrams now
+writes its `carrier` capabilities the way draft 02 §3.5 asks. A host that never
+sets `Config::datagrams` sends the same bytes it sent on 1.7.0.
+
 ### Fixed
 
 - **The datagram offer repeated the carrier entry the way §3.5 asks.** A client
@@ -15,6 +23,17 @@
   unchanged. Every capability this crate writes goes through `Cap::new` and the
   rest carry a single byte each, so no other field packs multiple values into
   one entry.
+
+### Vectors
+
+- **`caps-repeat-carrier-per-value`, vendored.** `tests/vectors.json` is
+  re-vendored from getwtp/wayfarer#95 with `VENDORED_SHA256` bumped in the same
+  commit. It is the §3.5 repeat rule as wire: three `carrier` entries of one
+  value each (`1`, `3`, `4`) next to `priority`, v1-encoded, decoding to four
+  entries in that order. `the_repeat_rule_vector_is_what_the_client_offers`
+  then asserts a datagram-capable client's own offer *is* those entries — the
+  half that fails on the pre-#38 encoder with one entry `[1, 3, 4]`, the shape
+  a relay reads as no carrier at all.
 
 ## 1.7.0 — 2026-12-16
 
