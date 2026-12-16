@@ -45,6 +45,7 @@ pub mod code {
 
 pub mod abi;
 pub mod frame;
+pub mod wire;
 
 mod client;
 

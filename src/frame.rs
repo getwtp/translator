@@ -22,6 +22,10 @@ pub const ERROR: u8 = 0x0b;
 pub const RESOLVE: u8 = 0x0c;
 pub const RESOLVED: u8 = 0x0d;
 pub const EXT: u8 = 0x0e;
+/// draft 02 §4: above every v1 id, so a v1 peer reads them as unknown frames it
+/// ignores rather than as anything it must answer.
+pub const RESUME: u8 = 0x0f;
+pub const RESUMED: u8 = 0x10;
 
 pub const FIN_FLAG: u8 = 0x01;
 
