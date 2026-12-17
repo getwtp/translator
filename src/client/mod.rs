@@ -12,6 +12,7 @@
 //! carrier (draft 02 §8.3).
 
 mod carriers;
+mod handoff;
 mod handshake;
 mod inbound;
 mod messages;
