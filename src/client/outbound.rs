@@ -243,7 +243,15 @@ impl Client {
             (n, covered, s.window_delta(), s.is_readable(), s.is_done())
         };
         if let Some(delta) = delta {
-            self.queue(carrier, frame::WINDOW, 0, id, &delta.to_le_bytes());
+            if self.carrier_takes_frames(carrier) {
+                self.queue_grant(carrier, id, delta);
+            } else if let Some(s) = self.session.stream_mut(id) {
+                // §7.4: a carrier that is gone carries no `WINDOW`. The bytes
+                // are consumed and the peer has not been told, so the credit
+                // stays in the stream's ledger for the carrier that resumes it
+                // rather than being spent on the one that died.
+                s.un_grant(delta);
+            }
         }
 
         // Carrier-level credit, on the same ledger a discard uses. Without it the

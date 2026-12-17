@@ -15,6 +15,7 @@
 
 use crate::carrier::CarrierId;
 use crate::frame;
+use crate::session::Stream;
 use crate::wire::caps;
 use crate::wire::resume::{self, StreamState};
 use crate::{code, Client, PeerError, Result, StreamId};
@@ -169,6 +170,20 @@ impl Client {
             // what makes `flush` re-derive the end below, behind the bytes the
             // stream still owes, instead of assuming the dead carrier wrote it.
             stream.fin_written = entry.flags & resume::FIN_RECEIVED != 0;
+            // §7.4: the credit this side owes for bytes the application consumed
+            // has to be issued on the carrier that resumes the stream. What it
+            // retains is charged to the window it resumes into, so a client that
+            // stays silent here holds a window it cannot spend: the relay opens
+            // the stream at what is left after those bytes and waits for the
+            // `WINDOW` that releases them.
+            let owed_grant = self
+                .session
+                .stream_mut(entry.stream)
+                .map(Stream::take_grant)
+                .unwrap_or(0);
+            if owed_grant > 0 {
+                self.queue_grant(carrier, entry.stream, owed_grant);
+            }
             answered.push(entry.stream);
         }
 

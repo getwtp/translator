@@ -200,10 +200,21 @@ impl Client {
     /// The host's transport for this carrier is gone. Nothing more is sent or
     /// accepted there; the session continues on its other carriers, and ends when
     /// this was the last one.
+    ///
+    /// §7.4: the `WINDOW`s it had not been handed died with it, so the credit
+    /// they carried goes back to the streams that owed it. The peer never saw
+    /// those bytes released, and a resume issues them on the carrier that
+    /// replaces this one.
     pub fn close_carrier(&mut self, carrier: CarrierId) {
-        if let Some(c) = self.carriers.get_mut(&carrier) {
-            c.close();
-            c.discard_out();
+        let Some(c) = self.carriers.get_mut(&carrier) else {
+            return;
+        };
+        c.close();
+        let lost = c.discard_out();
+        for (id, delta) in lost {
+            if let Some(s) = self.session.stream_mut(id) {
+                s.un_grant(delta);
+            }
         }
     }
 
