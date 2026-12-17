@@ -73,6 +73,15 @@ pub struct Carrier {
     pub out: Vec<u8>,
     /// Bytes that arrived and are not yet whole frames.
     pub inbuf: Vec<u8>,
+    /// §7.1: the host attached this carrier as a *recovery*, so it sends
+    /// `RESUME` as the first frame after the relay's `HELLO`. A carrier the host
+    /// attached for capacity carries this clear and fences nothing (§7.5).
+    pub resume_wanted: bool,
+    /// §7.4: one `RESUME` per carrier, and this one has gone out.
+    pub resume_sent: bool,
+    /// §7.1: the carrier MAY carry nothing but `RESUME` until `RESUMED`
+    /// answers it, and until then no new stream may be opened here.
+    pub awaiting_resumed: bool,
 }
 
 impl Carrier {
@@ -91,6 +100,9 @@ impl Carrier {
             datagrams: false,
             out: Vec::new(),
             inbuf: Vec::new(),
+            resume_wanted: false,
+            resume_sent: false,
+            awaiting_resumed: false,
         }
     }
 

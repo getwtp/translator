@@ -20,7 +20,8 @@ pub enum Kind {
 /// that arrived but have not been read yet, and the carrier it is pinned to.
 pub struct Stream {
     /// §8.3: a stream is pinned for life to the carrier its `CONNECT` went out
-    /// on. Only resumption moves it, and that is not implemented yet.
+    /// on. Only resumption moves it (§7.5), and that is the one thing
+    /// [`Stream::rebind`] is for.
     pub carrier: CarrierId,
     send_window: i64,
     pending: Vec<u8>,
@@ -152,6 +153,14 @@ impl Stream {
 
     pub fn enqueue(&mut self, data: &[u8]) {
         self.pending.extend_from_slice(data);
+    }
+
+    /// §7.5, §9.4: a resumed stream moves to another carrier and takes that
+    /// carrier's windows. Its id, its offsets and its buffers stay its own; only
+    /// where its bytes go changes, and it starts on fresh credit.
+    pub fn rebind(&mut self, carrier: CarrierId, peer_init_window: u32) {
+        self.carrier = carrier;
+        self.send_window = peer_init_window as i64;
     }
 
     /// Takes at most `max` bytes off the front of the send queue.

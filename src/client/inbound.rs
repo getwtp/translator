@@ -62,6 +62,14 @@ impl Client {
                 Ok(())
             }
             frame::DATAGRAM => self.on_datagram(carrier, f.stream, &f.payload),
+            frame::RESUMED => self.on_resumed(carrier, &f.payload),
+            // §7.4: `RESUME` is the client's half of the handshake. A relay that
+            // sends it has the roles backwards, and the carrier that carried it
+            // is not one this side can trust.
+            frame::RESUME => {
+                super::resume::relay_may_not_resume(self, carrier);
+                Ok(())
+            }
             frame::CONNECT => Err(Error::protocol("the relay may not open streams")),
             _ => Ok(()), // unknown frame types are ignored by design
         }

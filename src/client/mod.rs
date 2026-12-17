@@ -16,6 +16,7 @@ mod handshake;
 mod inbound;
 mod messages;
 mod outbound;
+mod resume;
 #[cfg(test)]
 mod tests;
 mod types;

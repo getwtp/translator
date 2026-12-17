@@ -69,17 +69,23 @@ impl Client {
             // new streams, so refuse here instead of sending a doomed CONNECT.
             return Err(Error::new(c.code, "connection closed"));
         }
-        let (ready, can_open, max_streams, peer_window) = {
+        let (ready, can_open, awaiting, max_streams, peer_window) = {
             let c = self.carrier(carrier)?;
             (
                 c.hello_recv,
                 c.can_open(),
+                c.awaiting_resumed,
                 c.max_streams(self.cfg.max_streams),
                 c.peer_init_stream_window(),
             )
         };
         if !ready {
             return Err(Error::protocol("CONNECT before HELLO"));
+        }
+        // §7.4: a `CONNECT` before `RESUMED` is refused by the relay and costs
+        // the id, so this side does not send one.
+        if awaiting {
+            return Err(Error::protocol("CONNECT before RESUMED"));
         }
         // §8.6: a carrier that received GOAWAY takes no new streams.
         if !can_open {
