@@ -105,16 +105,16 @@ impl Client {
                 continue;
             }
             // §7.4: impossible offsets are a stream fault. The relay cannot have
-            // received more than this side sent, and this side has no buffer to
-            // fill a gap below what it sent, so either is that stream's end.
+            // received more than this side sent, and it cannot have sent less
+            // than this side received.
             if entry.recv_offset > stream.sent_offset {
                 self.answer(carrier, entry.stream, code::PROTOCOL_VIOLATION);
                 self.end_locally(entry.stream, code::PROTOCOL_VIOLATION);
                 continue;
             }
-            if entry.recv_offset < stream.sent_offset {
-                self.answer(carrier, entry.stream, code::INTERNAL);
-                self.end_locally(entry.stream, code::INTERNAL);
+            if entry.sent_offset < stream.recv_offset {
+                self.answer(carrier, entry.stream, code::PROTOCOL_VIOLATION);
+                self.end_locally(entry.stream, code::PROTOCOL_VIOLATION);
                 continue;
             }
             let old = stream.carrier;
@@ -125,6 +125,14 @@ impl Client {
                 continue;
             };
             stream.rebind(carrier, peer_window);
+            // §7.4: everything above the offset the relay reported is owed
+            // again, from the replay buffer. A gap below what this side kept is
+            // this side's limit, not the peer's fault, and the code says so.
+            if stream.rewind_for_resume(entry.recv_offset).is_none() {
+                self.answer(carrier, entry.stream, code::INTERNAL);
+                self.end_locally(entry.stream, code::INTERNAL);
+                continue;
+            }
             // §7.4: an end state that happened during the gap is applied here
             // rather than lost with the carrier it happened on.
             if entry.flags & resume::RESET != 0 {
@@ -196,6 +204,14 @@ impl Client {
     /// see the two offsets §7.6 says are the whole of a resume.
     pub fn pending_resume_entries(&self) -> Vec<StreamState> {
         self.resume_entries()
+    }
+
+    /// §7.4, §7.6: how many bytes this side still holds for one stream's
+    /// retransmission. It never exceeds the peer's initial stream window, which
+    /// is the bound §3.5.2 puts on the buffer; `None` for an id this side does
+    /// not have.
+    pub fn retained_bytes(&self, id: StreamId) -> Option<usize> {
+        self.session.stream(id).map(|s| s.retained())
     }
 }
 

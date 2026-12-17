@@ -35,8 +35,22 @@ pub struct Stream {
     /// Set once a read has answered `Ok(0)`: the end of the stream has been
     /// handed to the application, so the stream stops being readable.
     pub eof_seen: bool,
-    /// §7.2: bytes put on a carrier, in order. What a `RESUME` would report.
+    /// §7.2: bytes put on a carrier, in order. What a `RESUME` reports, and the
+    /// end of the replay buffer §7.4 retransmits from.
     pub sent_offset: u32,
+    /// §3.5.2, §7.4: the peer's initial stream window, which is what bounds the
+    /// replay buffer: bytes it has not confirmed consuming can never exceed it.
+    peer_init_window: u32,
+    /// §7.4: bytes this side handed to a carrier and has not yet confirmation
+    /// for, oldest first, beginning at `replay_base`. It is exactly the range a
+    /// resume may have to replay, and never grows past `peer_init_window`.
+    replay: Vec<u8>,
+    replay_base: u32,
+    /// §7.4: bytes at the front of `pending` that the current carrier has not
+    /// been charged for yet — a retransmission after a resume, or a write whose
+    /// carrier went away before it was flushed. They are charged as they go out,
+    /// against the carrier that carries them now.
+    pub(crate) resent: u32,
     /// §7.2: bytes received in order, which is where the peer must resume from.
     pub recv_offset: u32,
     /// §6.5: `DATA` or `DATAGRAM`, decided by the `CONNECT` that made it.
@@ -64,6 +78,10 @@ impl Stream {
             fin_recv: false,
             eof_seen: false,
             sent_offset: 0,
+            peer_init_window,
+            replay: Vec::new(),
+            replay_base: 0,
+            resent: 0,
             recv_offset: 0,
             kind,
             datagrams: VecDeque::new(),
@@ -148,6 +166,7 @@ impl Stream {
             return false;
         }
         self.send_window += increment;
+        self.trim_replay();
         true
     }
 
@@ -161,17 +180,79 @@ impl Stream {
     pub fn rebind(&mut self, carrier: CarrierId, peer_init_window: u32) {
         self.carrier = carrier;
         self.send_window = peer_init_window as i64;
+        self.peer_init_window = peer_init_window;
+        // Nothing queued has been charged against this carrier, and the bytes a
+        // retransmission adds are charged the same way, so they share one count.
+        self.resent = self.pending.len() as u32;
     }
 
-    /// Takes at most `max` bytes off the front of the send queue.
+    /// Takes at most `max` bytes off the front of the send queue. What leaves
+    /// this way is what a carrier now holds, so it joins the replay buffer and
+    /// the buffer drops what the peer has confirmed.
     pub fn take_chunk(&mut self, max: usize) -> Option<Vec<u8>> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() || max == 0 {
             return None;
         }
         let take = self.pending.len().min(max);
         let chunk: Vec<u8> = self.pending.drain(..take).collect();
         self.sent_offset += chunk.len() as u32;
+        if self.kind == Kind::Tcp {
+            self.replay.extend_from_slice(&chunk);
+        }
+        self.trim_replay();
         Some(chunk)
+    }
+
+    /// §7.4: what the peer has confirmed it consumed. Every `WINDOW` grant is
+    /// credit it no longer needs because it consumed those bytes, so the byte it
+    /// can never ask to replay again is `sent + remaining - initial`; everything
+    /// below that leaves the buffer. The consequence is the bound §3.5.2 states:
+    /// what is retained is at most `initial - remaining`, never the transfer.
+    fn trim_replay(&mut self) {
+        let remaining = self.send_window.max(0) as u32;
+        let consumed = self
+            .sent_offset
+            .saturating_add(remaining)
+            .saturating_sub(self.peer_init_window);
+        if consumed <= self.replay_base {
+            return;
+        }
+        let drop = (consumed - self.replay_base) as usize;
+        let drop = drop.min(self.replay.len());
+        self.replay.drain(..drop);
+        self.replay_base += drop as u32;
+    }
+
+    /// How many bytes are held for a retransmission: what a test can assert the
+    /// buffer is bounded by.
+    pub fn retained(&self) -> usize {
+        self.replay.len()
+    }
+
+    /// §7.5, §7.4: the relay reports the offset it received in order. Everything
+    /// above it is owed again, so it goes back to the front of the send queue with
+    /// the offsets rewound — the same bytes, sent once more from where the peer
+    /// can still accept them. `None` means the gap is below what this side kept.
+    pub fn rewind_for_resume(&mut self, recv_offset: u32) -> Option<()> {
+        if recv_offset >= self.sent_offset {
+            return Some(());
+        }
+        if recv_offset < self.replay_base {
+            return None;
+        }
+        let at = (recv_offset - self.replay_base) as usize;
+        let owed: Vec<u8> = self.replay.drain(at..).collect();
+        debug_assert_eq!(
+            recv_offset as usize + owed.len(),
+            self.sent_offset as usize,
+            "the buffer covers exactly what was sent"
+        );
+        let mut pending = owed;
+        pending.extend_from_slice(&self.pending);
+        self.pending = pending;
+        self.resent += self.sent_offset - recv_offset;
+        self.sent_offset = recv_offset;
+        Some(())
     }
 
     /// Accepts bytes from the peer, enforcing the window we granted.
