@@ -17,20 +17,27 @@ use crate::{code, Client, Config, Error, PeerError, Result, VERSION};
 use crate::carrier::{CarrierId, Peer};
 
 /// The carriers this half will attach or serve (§3.5.1). A WebSocket carrier
-/// always; a `webtransport` one when the host asked for datagrams, and value `4`
-/// with it, because a carrier that cannot lose a datagram cannot carry one.
+/// always; a `webtransport` one when the host can carry WebTransport, and value
+/// `4` with it only when the host asked for datagrams, because a carrier that
+/// claims the datagram channel is a carrier that must be able to lose one.
+///
+/// §3.5.1's dependency runs one way (row `4`: "Advertising `4` without `3` is
+/// ignored"), so `3` alone is the offer of a host that carries WebTransport and
+/// no datagram channel: a relay reads it as reliable carriage and nothing else.
 ///
 /// §3.5 says `carrier`'s value list "may repeat. Repeat the entry once per
 /// value", and a relay reads one value per entry: each carrier value is its own
 /// entry here, never a packed list a reader would see as only its first value.
-fn client_caps(datagrams: bool) -> Vec<Cap> {
+fn client_caps(webtransport: bool, datagrams: bool) -> Vec<Cap> {
     let mut caps = vec![Cap::new(caps::CARRIER, false, &[caps::CARRIER_WS])];
-    if datagrams {
+    if webtransport {
         caps.push(Cap::new(
             caps::CARRIER,
             false,
             &[caps::CARRIER_WEBTRANSPORT],
         ));
+    }
+    if datagrams {
         caps.push(Cap::new(
             caps::CARRIER,
             false,
@@ -59,6 +66,20 @@ fn client_caps(datagrams: bool) -> Vec<Cap> {
 /// version-2 caps encoding (§3.4, §8.4).
 pub(crate) fn offer(cfg: &Config, session: &mut Session, datagrams: bool) -> Vec<u8> {
     let settled_v2 = session.version() == Some(VERSION_V2);
+    // §3.5: a carrier that carries datagrams is a WebTransport carrier, so the
+    // datagram flag implies `3`; the config's own bit is what offers `3` on its
+    // own. The two together are the offer `datagrams` alone has always made.
+    let webtransport = cfg.webtransport || datagrams;
+    // draft 01 §4.1: reserved and zero in v1. Draft 02 §4.1 defines `0` as
+    // "largest `DATAGRAM` payload the sender will accept, 0 = none", which is
+    // exactly a host offering the carrier without the datagram channel — so it
+    // says so instead of promising a size it would refuse. Flags `0` and `1`
+    // keep the field they have always sent.
+    let max_datagram = if cfg.version >= VERSION_V2 && (datagrams || !webtransport) {
+        cfg.max_datagram
+    } else {
+        0
+    };
     let h = hello::Hello {
         version: cfg.version,
         session: session.take_token(),
@@ -70,17 +91,12 @@ pub(crate) fn offer(cfg: &Config, session: &mut Session, datagrams: bool) -> Vec
         init_stream_window: cfg.init_stream_window,
         init_session_window: cfg.init_session_window,
         max_frame: cfg.max_frame,
-        // draft 01 §4.1: reserved and zero in v1.
-        max_datagram: if cfg.version >= VERSION_V2 {
-            cfg.max_datagram
-        } else {
-            0
-        },
+        max_datagram,
         // A v1-only client advertises nothing: draft 01's `HELLO` round-trip
         // vector carries an empty list, and a v2 client's offer is the pinned
         // `caps-v1-downgrade` one.
         caps: if cfg.version >= VERSION_V2 {
-            client_caps(datagrams)
+            client_caps(webtransport, datagrams)
         } else {
             Vec::new()
         },

@@ -16,6 +16,12 @@ impl Client {
     /// feeds it with [`Client::on_carrier_bytes`] and sends what
     /// [`Client::take_carrier_output`] returns.
     ///
+    /// Its `HELLO` offers the carriers this host can serve (§3.5.1): the
+    /// WebSocket one always, and `3` when [`Config::webtransport`] says this
+    /// host carries WebTransport — without `4` and without
+    /// `datagram-reliability` unless the host asked for datagrams, which is
+    /// [`Client::attach_datagram`]'s carrier.
+    ///
     /// Only a version-2 session with a token chain can hold one: §2.3 forbids
     /// attaching a second carrier to a version-1 connection, and §8.4 makes the
     /// token single-use, so there has to be one to present.

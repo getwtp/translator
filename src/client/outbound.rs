@@ -136,6 +136,13 @@ impl Client {
     /// the peer's `max_datagram`, or an association on a carrier that agreed no
     /// size, loses the datagram and nothing else.
     pub fn write_datagram(&mut self, id: StreamId, payload: &[u8]) -> Result<bool> {
+        // §5.3: a client that never offered the datagram capability refuses every
+        // `DATAGRAM` and says so, before it looks at the stream — the same answer
+        // `open_udp` gives, so a host that cannot open an association cannot send
+        // on one either.
+        if !self.cfg.datagrams {
+            return Err(Error::new(code::BLOCKED_BY_POLICY, "datagrams not enabled"));
+        }
         let Some(carrier) = self.session.stream_carrier(id) else {
             return Err(self.session.ended_error(id));
         };

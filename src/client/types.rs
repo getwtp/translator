@@ -26,6 +26,12 @@ pub struct Config {
     /// and accept `DATAGRAM` frames. Off by default, so a host that never wants
     /// UDP keeps the HELLO it has always sent and every datagram stays refused.
     pub datagrams: bool,
+    /// §3.5.1: offer carrier `3` (WebTransport) without carrier `4` and without
+    /// a `datagram-reliability` entry. For a host that can carry WebTransport
+    /// and implements no datagram send or receive: it advertises the carrier it
+    /// has and promises nothing else. Off by default, and implied by
+    /// [`Config::datagrams`], which still offers both.
+    pub webtransport: bool,
 }
 
 impl Default for Config {
@@ -39,6 +45,7 @@ impl Default for Config {
             version: crate::VERSION_MAX,
             max_datagram: crate::wire::MAX_DATAGRAM_V2,
             datagrams: false,
+            webtransport: false,
         }
     }
 }

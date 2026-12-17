@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Added
+
+- **A second ABI bit: carrier `3` without carrier `4`.** `FLAG_DATAGRAMS`
+  (`0x1`) made one bit say two things — "I carry WebTransport" and "I carry the
+  unreliable datagram channel of that connection, and can lose a datagram" — so
+  a host that wanted the carrier and implemented no datagram send or receive had
+  to claim the channel to get the carrier. `waf_client_new_flags` now takes
+  `0x2` (`FLAG_WEBTRANSPORT`) for exactly that host: the `HELLO` offers carrier
+  `3` alone, with no `4`, no `datagram-reliability` entry, and
+  `max_datagram = 0` (§4.1: 0 = none). `attach` offers `3` when
+  `Config::webtransport` says the host can carry it, where it previously offered
+  no WebTransport at all; `attach_datagram` still requires `datagrams`.
+- **`Config::webtransport`**, beside `Config::datagrams`. Datagram *legality*
+  still keys on `datagrams` alone, so a `0x2` host refuses `waf_open_udp`,
+  refuses `waf_send_datagram` with `BLOCKED_BY_POLICY` rather than dropping the
+  datagram, and refuses an inbound `DATAGRAM` per §5.3 exactly as a v1 client
+  does.
+
+Nothing existing changes: `0x1` keeps its exact meaning (carrier `3` and `4`
+plus `datagram-reliability`, `max_datagram` 1200) and `0` keeps the pinned
+`caps-v1-downgrade` bytes. No wire format, capability id, or frame changes.
+
 ## 1.8.0 — 2026-12-16
 
 A wire artifact and a client fix. No frame, field or capability value changes,
