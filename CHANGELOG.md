@@ -1,5 +1,64 @@
 # Changelog
 
+## 1.10.0 — 2026-12-17
+
+A session that survives its primary carrier becomes usable from the ABI. Before
+this release a host could only open a stream on the primary — after the loss
+resumption exists for, `waf_open` still queued its `CONNECT` on a carrier nobody
+drained, and the read timed out on a session that was otherwise healthy. Now a
+host attaches a carrier, names it on open, retires the primary with the call it
+already made, and learns a spent carrier from a code instead of a timeout
+(getwtp/translator#46, wayfarer#112/#113).
+
+### Added
+
+- **`waf_open_on(handle, carrier, host, host_len, port)`.** A stream on a named
+  carrier: the `CONNECT` goes out there and the stream is pinned to it for life
+  (§8.3). `carrier = 0` is the primary, so `waf_open_on(handle, 0, …)` is
+  `waf_open` and a host with one carrier passes 0. A new symbol rather than a
+  fifth parameter on `waf_open`: `c/waf.h` and every host built against it call
+  the four-argument form, and C has no default arguments that would let another
+  appear behind it — the same precedent `waf_open_ex` set.
+- **The rest of resumption's host surface, unreleased until now.**
+  `waf_attach(handle, flags)` returns the id of a carrier the core built the
+  `HELLO` for (`WAF_ATTACH_RESUME` for a recovery, zero for capacity);
+  `waf_carrier_awaiting_resumed` says when `RESUMED` has cleared;
+  `waf_on_carrier_bytes`, `waf_carrier_pending_len` and
+  `waf_take_carrier_output` are the per-carrier I/O pair. `WAF_FLAG_RESUME`
+  (`0x4`) on `waf_client_new_flags` offers the two session capabilities.
+- **The export count moves by one, 36 to 37**, and no enumeration export
+  arrived: every id a host can name came from `waf_client_new*` or from
+  `waf_attach`'s return value, so a list would be convenience, not capability.
+
+### Changed
+
+- **`0` is the primary in every carrier argument** — a sentinel, not an id; ids
+  start at `1` and `1` is the same carrier by its explicit id. This makes
+  `waf_close_carrier(handle, 0)` retire the primary, which `browser/wtp.js`
+  already calls on a lost transport and which used to answer `0` and close
+  nothing. A host that never calls a carrier export sends the bytes it always
+  did; the one call whose meaning changes is one no host could have relied on.
+- **An id the session does not hold is `-22` (`WAF_INVALID`), and nothing is
+  queued.** That replaces an id, a `CONNECT` in a dead carrier's buffer and a
+  read that timed out. A host treats the id as spent: attach again and retry
+  with a new stream id (§8.5). A draining carrier still answers
+  `BLOCKED_BY_POLICY` and a recovery carrier waiting for `RESUMED` still
+  answers the relay's `PROTOCOL_VIOLATION`. `waf_open` follows the same rule
+  for the primary, because it is `waf_open_on(handle, 0, …)`.
+
+### Fixed
+
+- **`waf_carrier_ready` answers 0 for a closed carrier**, and
+  `waf_carrier_awaiting_resumed` answers 0 too. A closed carrier keeps the
+  `hello_recv` its handshake set, so readiness and liveness disagreed — the same
+  silence as a close that reports success and closes nothing. A host whose
+  transport died asks readiness, gets 0, and knows the id is spent.
+- **A resume adopts the relay's fresh receive window** (#45). A client that was
+  behind at the seam refused the relay's first post-seam burst with
+  `FLOW_CONTROL_ERROR`; `rebind` now takes the window this side advertised,
+  keeps the bytes buffered at the seam in their own bucket so draining them
+  grants nothing a second time, and `src/client/resume.rs` passes it through.
+
 ## 1.9.0 — 2026-12-16
 
 Carrier `3` and its datagram channel become two claims instead of one. No
