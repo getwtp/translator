@@ -70,3 +70,17 @@ fn a_take_past_the_end_is_none_and_never_wraps() {
     assert_eq!(frame::take(&buf, &mut o, 2), Some(&[3u8, 4][..]));
     assert_eq!(o, 4);
 }
+
+/// `max_frame` is configuration, and neither `Config` nor the flags cap it: at
+/// `u32::MAX` a length of `0xFFFF_FFF8` makes `8 + len` wrap to 0 on a 32-bit
+/// target and the slice `8..0` panics. A buffer that short is not yet a frame.
+#[test]
+fn a_frame_length_that_would_wrap_is_not_yet_a_frame() {
+    let mut buf = vec![frame::PING, 0];
+    frame::put_varint(&mut buf, 0); // stream
+    frame::put_varint(&mut buf, 0xFFFF_FFF8); // length
+    assert_eq!(buf.len(), 8);
+
+    let parsed = frame::parse_frame(&buf, u32::MAX as usize).expect("not an error, just short");
+    assert!(parsed.is_none(), "eight bytes are not a frame that size");
+}
