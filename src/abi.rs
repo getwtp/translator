@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use crate::client::{MAX_TOKEN, SESSION_TOKEN_MAX};
+use crate::client::SESSION_TOKEN_MAX;
 use crate::{CarrierId, Client, Config, ConnectOpts, Error, PeerError, Resolved};
 
 static CLIENTS: Mutex<BTreeMap<u32, Client>> = Mutex::new(BTreeMap::new());
