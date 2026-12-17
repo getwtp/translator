@@ -296,7 +296,11 @@ impl Client {
     }
 
     /// Moves queued bytes into the pinned carrier's output buffer. Credit was
-    /// charged on write, so this only has to respect the peer's frame size.
+    /// charged on write, so this only has to respect the peer's frame size —
+    /// except for bytes the current carrier was never charged for. A
+    /// retransmission after a resume, and a write whose carrier went away before
+    /// it was flushed, are charged here against the carrier that carries them
+    /// now (§7.4: retransmission runs on fresh credit).
     pub(crate) fn flush(&mut self, id: StreamId) {
         let Some(carrier) = self.session.stream_carrier(id) else {
             return;
@@ -310,13 +314,36 @@ impl Client {
             ),
             None => return,
         } as usize;
-        let Some(out) = self.carriers.get_mut(&carrier).map(|c| &mut c.out) else {
-            return;
-        };
-        let Some(s) = self.session.stream_mut(id) else {
-            return;
-        };
-        while let Some(chunk) = s.take_chunk(max) {
+        loop {
+            let carrier_credit = self
+                .carriers
+                .get(&carrier)
+                .map(|c| c.windows.send_credit())
+                .unwrap_or(0);
+            let Some((chunk, charged)) = self.session.stream_mut(id).and_then(|s| {
+                let room = if s.resent > 0 {
+                    s.credit(carrier_credit).min(s.resent as usize)
+                } else {
+                    usize::MAX
+                };
+                let chunk = s.take_chunk(max.min(room))?;
+                let charged = chunk.len().min(s.resent as usize) as u32;
+                if charged > 0 {
+                    s.charge(charged as usize);
+                    s.resent -= charged;
+                }
+                Some((chunk, charged))
+            }) else {
+                return;
+            };
+            if charged > 0 {
+                if let Some(c) = self.carriers.get_mut(&carrier) {
+                    c.windows.spend(charged as usize);
+                }
+            }
+            let Some(out) = self.carriers.get_mut(&carrier).map(|c| &mut c.out) else {
+                return;
+            };
             frame::put_frame(out, frame::DATA, 0, id, &chunk);
         }
     }

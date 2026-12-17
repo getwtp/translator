@@ -252,13 +252,14 @@ fn a_resumed_offset_beyond_what_was_sent_is_a_stream_fault() {
 }
 
 #[test]
-fn a_resumed_offset_below_what_was_sent_is_this_side_s_retention_limit() {
-    // §7.4: with no replay buffer the gap cannot be filled, and the code says
-    // the limit is local rather than the peer's fault.
+fn a_reported_offset_below_what_was_sent_is_retransmitted_from_this_side_s_count() {
+    // §7.4: everything above the offset the relay reports is owed again, and it
+    // comes out of the buffer this side kept, not from anything the dead carrier
+    // remembered.
     let mut c = resuming_client(b"tok-1", &resume_caps());
     let a = c.open("a.example", 443, ConnectOpts::default()).unwrap();
     c.take_output();
-    assert_eq!(c.write(a, b"four").unwrap(), 4);
+    assert_eq!(c.write(a, b"01234567").unwrap(), 8);
     c.take_output();
     c.close_carrier(c.primary_carrier());
 
@@ -276,7 +277,95 @@ fn a_resumed_offset_below_what_was_sent_is_this_side_s_retention_limit() {
             0,
             &resume::encode(&[resume::StreamState {
                 stream: a,
-                recv_offset: 2,
+                recv_offset: 3,
+                sent_offset: 0,
+                flags: 0,
+                code: 0,
+            }])
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    let sent = frames(&c.take_carrier_output(second));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].0, sent[0].2),
+        (frame::DATA, a),
+        "the missing bytes are replayed, not a reset"
+    );
+    assert_eq!(sent[0].3, b"34567", "exactly the range the relay is behind");
+    assert_eq!(
+        c.pending_resume_entries()[0].sent_offset,
+        8,
+        "a retransmission does not renumber what this side counted"
+    );
+
+    // A second loss with nothing owed sends nothing: the offsets are level.
+    c.close_carrier(second);
+    let third = c.attach_resume().unwrap();
+    c.take_carrier_output(third);
+    c.on_carrier_bytes(third, &v2_relay(b"tok-3", &resume_caps(), 65_536))
+        .unwrap();
+    c.take_carrier_output(third);
+    c.on_carrier_bytes(
+        third,
+        &one(
+            frame::RESUMED,
+            0,
+            0,
+            &resume::encode(&[resume::StreamState {
+                stream: a,
+                recv_offset: 8,
+                sent_offset: 0,
+                flags: 0,
+                code: 0,
+            }])
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    assert!(c.take_carrier_output(third).is_empty(), "nothing to replay");
+    assert_eq!(c.write(a, b"more").unwrap(), 4);
+    assert_eq!(
+        frames(&c.take_carrier_output(third))[0].3,
+        b"more",
+        "and the stream carries on"
+    );
+}
+
+#[test]
+fn a_reported_offset_below_the_retained_bytes_is_this_side_s_limit() {
+    // §7.4: the bytes the relay asks for are gone — a local retention limit, so
+    // the code says `INTERNAL` rather than blaming the peer, and the stream ends
+    // instead of resuming with a hole.
+    let mut c = resuming_client(b"tok-1", &resume_caps());
+    let a = c.open("a.example", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    // One window's worth, then the credit back: the grant is what tells this side
+    // the peer consumed it, and the buffer drops those bytes.
+    assert_eq!(c.write(a, &[7u8; 4096]).unwrap(), 4096);
+    c.take_output();
+    c.on_bytes(&window(a, 4096)).unwrap();
+    assert_eq!(c.retained_bytes(a), Some(0), "confirmed bytes are released");
+    assert_eq!(c.write(a, &[8u8; 4096]).unwrap(), 4096);
+    c.take_output();
+    c.close_carrier(c.primary_carrier());
+
+    let second = c.attach_resume().unwrap();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(second, &v2_relay(b"tok-2", &resume_caps(), 65_536))
+        .unwrap();
+    c.take_carrier_output(second);
+
+    c.on_carrier_bytes(
+        second,
+        &one(
+            frame::RESUMED,
+            0,
+            0,
+            &resume::encode(&[resume::StreamState {
+                stream: a,
+                recv_offset: 2000,
                 sent_offset: 0,
                 flags: 0,
                 code: 0,
@@ -289,6 +378,29 @@ fn a_resumed_offset_below_what_was_sent_is_this_side_s_retention_limit() {
     assert_eq!((sent[0].0, sent[0].2), (frame::RESET, a));
     let reset = u16::from_le_bytes([sent[0].3[0], sent[0].3[1]]);
     assert_eq!(reset, code::INTERNAL);
+}
+
+#[test]
+fn the_replay_buffer_never_holds_more_than_the_stream_window() {
+    // §3.5.2, §7.4: the buffer is bounded by flow-control credit. A client that
+    // kept every byte it ever sent would fail here, which is the point: the rule
+    // is a bound on what exists, and a bound nothing tests is a preference.
+    let mut c = resuming_client(b"tok-1", &resume_caps());
+    let a = c.open("a.example", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    for _ in 0..4 {
+        assert_eq!(c.write(a, &[9u8; 4096]).unwrap(), 4096);
+        c.take_output();
+        let held = c.retained_bytes(a).unwrap();
+        assert!(held <= 4096, "at most one window is held, got {held}");
+        c.on_bytes(&window(a, 4096)).unwrap();
+        c.take_output();
+        assert_eq!(
+            c.retained_bytes(a),
+            Some(0),
+            "a grant releases what it covers"
+        );
+    }
 }
 
 #[test]
@@ -362,4 +474,29 @@ fn resume_is_refused_when_the_host_never_offered_it() {
         code::BLOCKED_BY_POLICY,
         "a client that never offered the capability cannot send the frame"
     );
+}
+
+/// §7.6: what the client keeps is the token from the last `HELLO` **response**,
+/// never the one it presented. A client that stored what it sent fails here: its
+/// second attach would replay a dead token and be given a fresh session.
+#[test]
+fn each_attach_presents_the_token_the_last_hello_response_issued() {
+    let mut c = resuming_client(b"tok-a", &resume_caps());
+
+    let second = c.attach().unwrap();
+    let (_, presented, _) = carrier_offer(&mut c, second);
+    assert_eq!(
+        presented, b"tok-a",
+        "the chain starts with the first response"
+    );
+    c.on_carrier_bytes(second, &v2_relay(b"tok-b", &resume_caps(), 65_536))
+        .unwrap();
+
+    let third = c.attach().unwrap();
+    let (_, presented, _) = carrier_offer(&mut c, third);
+    assert_eq!(
+        presented, b"tok-b",
+        "the response rotated the token, and the presented one is already dead"
+    );
+    assert_ne!(presented, b"tok-a", "replay would start a fresh session");
 }
