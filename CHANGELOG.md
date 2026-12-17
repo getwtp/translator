@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.11.2 — 2026-12-17
+
+Credit a client has already earned survives the carrier that would have carried
+it. Before this, a client that was behind at a full window resumed onto a zero
+window and never moved it again, which a user saw as a hang.
+
+**A grant is credit the stream owes, not a frame emitted at read time
+(translator#65).** `RESUMED` gives a stream a window that is its **total**, with
+the bytes the relay still retains charged against it (§7.4, and the relay's half
+in getwtp/posthouse#38: `init_stream_window − retained`). Only a `WINDOW`
+releases a retained byte. The client emitted its grant onto whatever carrier
+existed at the moment of the read and had no way to re-issue one, so four cases
+spent the credit and lost it:
+
+- bytes read whose grant had not crossed the half-window threshold — `rebind`
+  zeroed `recv_consumed`, dropping the credit outright;
+- bytes read after the transport died and before `RESUMED` — the `WINDOW` was
+  queued onto a closed carrier and discarded, while `recv_window` moved anyway;
+- a grant still queued in a dying carrier's output — the frame went with the
+  carrier and nothing re-issued it;
+- bytes buffered *unread* at the seam — read under the old "the fresh window
+  covers them" reading, so they earned no grant and could never be released.
+
+The credit is the stream's now. `close_carrier` gives back the grants a dead
+transport took with it, a read on a carrier that takes no frames keeps the credit
+in the stream, `rebind` carries `recv_consumed` across, and `RESUMED` issues it on
+the carrier that resumes the stream. Bytes buffered unread at the seam earn their
+grant when they are read — the relay retains them until a `WINDOW` releases them,
+so a grant withheld for them is headroom the peer never gets back.
+
+The failure was invisible from inside the client, whose own ledger reads a full
+window; on the wire it was a stream running at `window − credit lost` and, for a
+client behind at a full window, at zero. `tests/resume_credit.rs` measures the
+relay's usable headroom instead, and `bytes_buffered_before_the_seam_do_not_earn_a_second_grant`
+is replaced by its successor, which asserts both the new reading and the property
+the old one protected — one window, never a second on top.
+
+No wire change and no ABI change: a grant past 2^31−1 stays the stream's
+`FLOW_CONTROL_ERROR`, and no vector moved.
+
+**This pairs with getwtp/posthouse 0.1.5, and the two releases are one contract
+change — neither is correct alone.** A client on 1.11.2 against a relay up to
+0.1.4 overruns the client's window by the bytes still unread at the seam and is
+refused `FLOW_CONTROL_ERROR`; a relay on 0.1.5 against a client up to 1.11.1
+deadlocks a client that is behind at the seam.
+
 ## 1.11.1 — 2026-12-17
 
 Two defects on the resume path, both of them accounting: a window read as extra
