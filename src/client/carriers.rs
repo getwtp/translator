@@ -92,11 +92,29 @@ impl Client {
         Ok(id)
     }
 
-    /// True once this carrier has exchanged its `HELLO`: `open_on` needs it.
+    /// True once this carrier has exchanged its `HELLO` **and** the session
+    /// still holds it: `open_on` needs both.
+    ///
+    /// Readiness is not liveness. A closed carrier keeps the `hello_recv` its
+    /// handshake set, so a host that asked only "has this carrier said `HELLO`"
+    /// would be told its dead transport is open — the same silence as a close
+    /// that answers success and closes nothing. A carrier the host retired, or
+    /// one the session never had, is not ready.
     pub fn carrier_ready(&self, carrier: CarrierId) -> bool {
         self.carriers
             .get(&carrier)
-            .map(|c| c.hello_sent && c.hello_recv)
+            .map(|c| c.life != Life::Closed && c.hello_sent && c.hello_recv)
+            .unwrap_or(false)
+    }
+
+    /// True while this carrier is one the session holds: present, and not
+    /// closed. `waf_open_on` and `waf_close_carrier` refuse anything else with
+    /// `WAF_INVALID`, so a spent id is a code rather than a queue into a
+    /// carrier nobody reads (§002, "The error a host sees").
+    pub fn holds_carrier(&self, carrier: CarrierId) -> bool {
+        self.carriers
+            .get(&carrier)
+            .map(|c| c.life != Life::Closed)
             .unwrap_or(false)
     }
 

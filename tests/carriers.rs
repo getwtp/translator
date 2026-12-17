@@ -175,6 +175,25 @@ fn a_carrier_the_host_drops_leaves_the_session_on_its_others() {
     assert!(c.open("a.example", 443, ConnectOpts::default()).is_ok());
 }
 
+/// §002: readiness is not liveness. A closed carrier keeps the `hello_recv` its
+/// handshake set, so a host that asked only "did this carrier say HELLO" would
+/// be told its dead transport is open — the same silence as a close that
+/// answers success and closes nothing.
+#[test]
+fn a_carrier_the_host_dropped_is_not_ready() {
+    let (mut c, second) = two_carriers();
+    assert!(
+        c.carrier_ready(second),
+        "settled its HELLO while the host held it"
+    );
+    c.close_carrier(second);
+    assert!(
+        !c.carrier_ready(second),
+        "a carrier whose transport is gone is not ready"
+    );
+    assert!(c.carrier_ready(c.primary_carrier()));
+}
+
 #[test]
 fn the_session_token_chain_is_single_use_and_forward_only() {
     let mut c = Client::new(Config::default());
