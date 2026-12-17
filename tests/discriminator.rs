@@ -500,3 +500,112 @@ fn each_attach_presents_the_token_the_last_hello_response_issued() {
     );
     assert_ne!(presented, b"tok-a", "replay would start a fresh session");
 }
+
+/// `len` bytes of `DATA` in frames the client's window accepts, `FIN` on the
+/// last one, with a deterministic pattern so a loss or duplicate across the
+/// seam changes what the host reads. Returns the wire bytes and the bytes the
+/// host should read.
+fn peer_stream(id: u32, len: usize, seed: u8, fin: bool) -> (Vec<u8>, Vec<u8>) {
+    const CHUNK: usize = 16 * 1024;
+    let expect: Vec<u8> = (0..len).map(|i| (i % 251) as u8 ^ seed).collect();
+    let mut msg = Vec::new();
+    let mut sent = 0;
+    while sent < len {
+        let n = (len - sent).min(CHUNK);
+        let last = sent + n == len;
+        let flags = if fin && last { frame::FIN_FLAG } else { 0 };
+        frame::put_frame(&mut msg, frame::DATA, flags, id, &expect[sent..sent + n]);
+        sent += n;
+    }
+    (msg, expect)
+}
+
+/// A client whose only carrier dies with `buffered` bytes received and unread,
+/// resumed onto a second carrier. Returns the client, the stream, the second
+/// carrier, and the bytes buffered at the seam.
+fn behind_a_drop(buffered: usize) -> (Client, u32, u32, Vec<u8>) {
+    let mut c = resuming_client(b"tok-1", &resume_caps());
+    let a = c.open("a.example", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    let (wire, want) = peer_stream(a, buffered, 0x5a, false);
+    c.on_bytes(&wire).unwrap();
+    c.close_carrier(c.primary_carrier());
+
+    let second = c.attach_resume().unwrap();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(second, &v2_relay(b"tok-2", &resume_caps(), 65_536))
+        .unwrap();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(
+        second,
+        &one(
+            frame::RESUMED,
+            0,
+            0,
+            &resume::encode(&[resume::StreamState {
+                stream: a,
+                recv_offset: 0,
+                sent_offset: buffered as u32,
+                flags: 0,
+                code: 0,
+            }])
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    (c, a, second, want)
+}
+
+/// translator#45 is timing-dependent: it appears only when the host is behind
+/// at the drop, with bytes received and unread when `RESUMED` adopts the
+/// relay's fresh window. The other resume tests keep the client drained, so
+/// their receive window is whole at the seam and the missing half of `rebind`
+/// is invisible. Here the whole first window is still unread.
+#[test]
+fn a_client_behind_at_the_seam_accepts_the_relays_fresh_window() {
+    let window = 262_144usize; // `Config::default().init_stream_window`
+    let (mut c, a, second, before) = behind_a_drop(window);
+
+    let (wire, after) = peer_stream(a, window, 0xa5, true);
+    c.on_carrier_bytes(second, &wire)
+        .expect("the relay's first fresh window must be accepted");
+
+    let mut got = Vec::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        match c.read(a, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) => panic!("read after the seam: {e:?}"),
+        }
+    }
+    let mut want = before;
+    want.extend_from_slice(&after);
+    assert_eq!(got, want, "the stream is byte-exact across the seam");
+    assert_eq!(c.connection_error(), None);
+}
+
+/// §7.4: a resumed stream starts on the fresh window and that window is the
+/// credit for the buffer it already holds. Reading those bytes must not return
+/// any of it again: a client that does hands the peer window beyond what it
+/// was given, and the next legitimate burst is no longer the bound.
+#[test]
+fn bytes_buffered_before_the_seam_do_not_earn_a_second_grant() {
+    let window = 262_144usize;
+    let (mut c, a, second, _before) = behind_a_drop(window);
+    c.take_carrier_output(second);
+
+    let mut buf = [0u8; 65_536];
+    let mut read = 0;
+    while read < window {
+        read += c.read(a, &mut buf).expect("buffered bytes are readable");
+    }
+    assert_eq!(read, window);
+
+    let sent = frames(&c.take_carrier_output(second));
+    assert!(
+        sent.iter()
+            .all(|(kind, _, stream, _)| *kind != frame::WINDOW || *stream != a),
+        "a byte buffered across the seam was granted twice: {sent:?}"
+    );
+}

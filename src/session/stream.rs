@@ -30,6 +30,10 @@ pub struct Stream {
     recv_window: u32,
     /// Bytes the application has consumed since the last grant.
     recv_consumed: u32,
+    /// §7.4: bytes that arrived before a resume and were still unread when the
+    /// fresh window was adopted. That window is the credit for them, so reading
+    /// one back grants the peer nothing.
+    covered: usize,
     pub fin_sent: bool,
     pub fin_recv: bool,
     /// Set once a read has answered `Ok(0)`: the end of the stream has been
@@ -74,6 +78,7 @@ impl Stream {
             rx: Vec::new(),
             recv_window: our_recv_window,
             recv_consumed: 0,
+            covered: 0,
             fin_sent: false,
             fin_recv: false,
             eof_seen: false,
@@ -136,13 +141,16 @@ impl Stream {
         (self.recv_window, self.recv_consumed, self.rx.len())
     }
 
-    /// Throws away received bytes that will never be read, returning how many.
-    /// The caller hands the same count back to the carrier's ledger, because
-    /// that is where they were charged on arrival.
+    /// Throws away received bytes that will never be read, returning how many
+    /// still have to go back to the carrier's ledger. Bytes that predate a
+    /// resume are already covered by the fresh window, so they are not among
+    /// them.
     pub fn discard(&mut self) -> usize {
         let n = self.rx.len();
+        let covered = n.min(self.covered);
+        self.covered -= covered;
         self.rx.clear();
-        n
+        n - covered
     }
 
     pub fn has_pending(&self) -> bool {
@@ -177,13 +185,30 @@ impl Stream {
     /// §7.5, §9.4: a resumed stream moves to another carrier and takes that
     /// carrier's windows. Its id, its offsets and its buffers stay its own; only
     /// where its bytes go changes, and it starts on fresh credit.
-    pub fn rebind(&mut self, carrier: CarrierId, peer_init_window: u32) {
+    ///
+    /// §7.4 "A stream resumed onto a carrier starts with that carrier's
+    /// `init_stream_window` and `init_session_window`" is the half that sets the
+    /// receive ledger to the window this side advertised on the new carrier:
+    /// the relay's send side starts at exactly that window, so refusing a frame
+    /// it is entitled to send is a `FLOW_CONTROL_ERROR` across the seam.
+    ///
+    /// §7.4 "Retransmission runs on fresh credit" is the half that says the
+    /// bytes already buffered earn nothing back: they were credit the old
+    /// window accounted for, and the fresh window is the credit for the buffer
+    /// they occupy now. Reading them back into `recv_window` would hand the
+    /// peer more than the window it was given, and the grant pending from before
+    /// the seam is subsumed by that fresh window rather than added to it.
+    pub fn rebind(&mut self, carrier: CarrierId, peer_init_window: u32, our_recv_window: u32) {
         self.carrier = carrier;
         self.send_window = peer_init_window as i64;
         self.peer_init_window = peer_init_window;
         // Nothing queued has been charged against this carrier, and the bytes a
         // retransmission adds are charged the same way, so they share one count.
         self.resent = self.pending.len() as u32;
+
+        self.recv_window = our_recv_window;
+        self.recv_consumed = 0;
+        self.covered = self.rx.len();
     }
 
     /// Takes at most `max` bytes off the front of the send queue. What leaves
@@ -272,21 +297,26 @@ impl Stream {
         Ok(())
     }
 
-    /// Copies into `out`. `Ok(0)` means end of stream; `would_block` means wait.
-    pub fn read_into(&mut self, out: &mut [u8]) -> Result<usize> {
+    /// Copies into `out`. `Ok((0, 0))` means end of stream; `would_block` means
+    /// wait. The second count is how many of those bytes predate a resume and
+    /// are already covered by the fresh window: the caller must not return them
+    /// to the carrier's session ledger either (§7.4).
+    pub fn read_into(&mut self, out: &mut [u8]) -> Result<(usize, usize)> {
         let n = out.len().min(self.rx.len());
         if n == 0 {
             return if self.fin_recv {
                 self.eof_seen = true;
-                Ok(0)
+                Ok((0, 0))
             } else {
                 Err(Error::would_block())
             };
         }
         out[..n].copy_from_slice(&self.rx[..n]);
         self.rx.drain(..n);
-        self.recv_consumed += n as u32;
-        Ok(n)
+        let covered = n.min(self.covered);
+        self.covered -= covered;
+        self.recv_consumed += (n - covered) as u32;
+        Ok((n, covered))
     }
 
     /// The receiver's side of flow control: once half of the *remaining* window

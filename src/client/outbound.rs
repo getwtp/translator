@@ -235,12 +235,12 @@ impl Client {
         let Some(carrier) = self.session.stream_carrier(id) else {
             return self.read_finished(id);
         };
-        let (n, delta, ready, done) = {
+        let (n, covered, delta, ready, done) = {
             let Some(s) = self.session.stream_mut(id) else {
                 return self.read_finished(id);
             };
-            let n = s.read_into(out)?;
-            (n, s.window_delta(), s.is_readable(), s.is_done())
+            let (n, covered) = s.read_into(out)?;
+            (n, covered, s.window_delta(), s.is_readable(), s.is_done())
         };
         if let Some(delta) = delta {
             self.queue(carrier, frame::WINDOW, 0, id, &delta.to_le_bytes());
@@ -250,7 +250,9 @@ impl Client {
         // peer's session window drains to zero and it stops sending entirely, no
         // matter what the per-stream windows say. It is the deadlock that only
         // appears after ~8 MiB.
-        self.release_credit(carrier, n);
+        // §7.4: bytes buffered across a resume are already covered by the fresh
+        // window, so only the rest was charged against this carrier.
+        self.release_credit(carrier, n - covered);
         if done {
             self.finish(id, None);
         }
