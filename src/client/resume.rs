@@ -84,6 +84,9 @@ impl Client {
         let carrier_state = self.carrier_mut(carrier)?;
         carrier_state.awaiting_resumed = false;
         let peer_window = carrier_state.peer_init_stream_window();
+        // §7.4: the relay's send window on a resumed stream is the window this
+        // side advertised, which is the fresh receive window the stream adopts.
+        let our_stream_window = self.cfg.init_stream_window;
 
         let entries = resume::decode(payload)?;
         let duplicate = resume::duplicate_stream(&entries);
@@ -124,7 +127,7 @@ impl Client {
             let Some(stream) = self.session.stream_mut(entry.stream) else {
                 continue;
             };
-            stream.rebind(carrier, peer_window);
+            stream.rebind(carrier, peer_window, our_stream_window);
             // §7.4: everything above the offset the relay reported is owed
             // again, from the replay buffer. A gap below what this side kept is
             // this side's limit, not the peer's fault, and the code says so.
