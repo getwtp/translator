@@ -12,6 +12,7 @@
 //! carrier (draft 02 §8.3).
 
 mod carriers;
+mod handoff;
 mod handshake;
 mod inbound;
 mod messages;
@@ -51,6 +52,7 @@ impl Client {
         let hello = handshake::offer(&cfg, &mut session, cfg.datagrams);
         let mut primary = Carrier::new(cfg.init_session_window);
         primary.datagrams = cfg.datagrams;
+        primary.resume_wanted = cfg.primary_resume;
         primary.preface();
         primary.queue(crate::frame::HELLO, 0, 0, &hello);
         primary.hello_sent = true;

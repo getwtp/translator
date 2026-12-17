@@ -93,6 +93,29 @@ impl Stream {
         }
     }
 
+    /// §7.1, §7.6: a stream another host began, adopted here so this side's
+    /// `RESUME` can name it. Nothing about it is replayed: `replay_base` starts
+    /// at the offset this side says it sent, so a relay that asks for bytes
+    /// below that is refused rather than answered with a hole (§7.4). The two
+    /// offsets are the other host's claim until `RESUMED` confirms them (§7.3).
+    pub fn adopt(
+        carrier: CarrierId,
+        peer_init_window: u32,
+        our_recv_window: u32,
+        sent_offset: u32,
+        recv_offset: u32,
+        flags: u8,
+    ) -> Self {
+        Self {
+            sent_offset,
+            recv_offset,
+            replay_base: sent_offset,
+            fin_recv: flags & crate::wire::resume::FIN_RECEIVED != 0,
+            fin_sent: flags & crate::wire::resume::FIN_SENT != 0,
+            ..Self::new(carrier, peer_init_window, our_recv_window, Kind::Tcp)
+        }
+    }
+
     /// One datagram for the application. `false` means the queue was full and
     /// the oldest was dropped: a loss is not an error, and the queue is the
     /// bound on what an unread association costs.

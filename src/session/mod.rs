@@ -92,6 +92,13 @@ impl Session {
         self.next_token.is_empty()
     }
 
+    /// §8.4: the chain's current token, copied and not spent. What a host reads
+    /// when it hands the session to another host; [`Session::take_token`] stays
+    /// the one an attach uses, so a host cannot fork the chain by accident.
+    pub fn next_token(&self) -> &[u8] {
+        &self.next_token
+    }
+
     pub fn version(&self) -> Option<u16> {
         self.version
     }
