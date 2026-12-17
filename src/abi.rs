@@ -37,6 +37,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
+use crate::client::{MAX_TOKEN, SESSION_TOKEN_MAX};
 use crate::{CarrierId, Client, Config, ConnectOpts, Error, PeerError, Resolved};
 
 static CLIENTS: Mutex<BTreeMap<u32, Client>> = Mutex::new(BTreeMap::new());
@@ -181,8 +182,67 @@ pub unsafe extern "C" fn waf_client_new_flags(
         init_session_window: init_session_window.max(1),
         max_frame: max_frame.max(1024),
         token: bytes(token_ptr, token_len).to_vec(),
+        session_token: Vec::new(),
         // The newest version this build speaks. The relay answers with the one
         // it supports, and a v1 answer makes this an ordinary v1 client.
+        version: crate::VERSION_MAX,
+        max_datagram: crate::wire::MAX_DATAGRAM_V2,
+        datagrams: flags & FLAG_DATAGRAMS != 0,
+        webtransport: flags & FLAG_WEBTRANSPORT != 0,
+        resume: flags & (FLAG_RESUME | FLAG_PRIMARY_RESUME) != 0,
+        primary_resume: flags & FLAG_PRIMARY_RESUME != 0,
+    };
+    let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut clients) = CLIENTS.lock() {
+        clients.insert(handle, Client::new(cfg));
+        return handle;
+    }
+    0
+}
+
+/// Creates a client that is **picking a session up**: its first carrier presents
+/// `session_ptr`/`session_len` as the chain token §8.4 issued to another host, so
+/// the relay joins this client to that session rather than starting one.
+///
+/// This is a second constructor because the two tokens a `HELLO` carries are not
+/// the same field and must not be confused: `token` is the credential a relay
+/// authenticates (§8.1), and `session` is the chain token that names an existing
+/// session (§8.4). [`waf_client_new_flags`] can only carry the first; a host
+/// handed a session has the second, so it needs both to be sayable at once.
+///
+/// `flags` is the same word [`waf_client_new_flags`] takes — [`FLAG_RESUME`],
+/// [`FLAG_PRIMARY_RESUME`], the carrier bits. Answers a handle, or `0` when the
+/// arguments are unusable: a session token of no bytes or past §8.4's 16.
+///
+/// # Safety
+/// `session_ptr`/`session_len` and `token_ptr`/`token_len` must describe
+/// readable buffers, or be null and 0.
+#[no_mangle]
+pub unsafe extern "C" fn waf_client_new_session(
+    max_streams: u32,
+    init_stream_window: u32,
+    init_session_window: u32,
+    max_frame: u32,
+    session_ptr: *const u8,
+    session_len: usize,
+    token_ptr: *const u8,
+    token_len: usize,
+    flags: u32,
+) -> u32 {
+    let session_token = bytes(session_ptr, session_len);
+    if session_token.is_empty() || session_token.len() > SESSION_TOKEN_MAX {
+        // A client with no token is not picking anything up, and one past §8.4's
+        // 16 bytes could not be presented: the `HELLO` encoder refuses it, and a
+        // refused offer is an empty `HELLO` rather than the error it should be.
+        return 0;
+    }
+    let cfg = Config {
+        max_streams: max_streams.max(1),
+        init_stream_window: init_stream_window.max(1),
+        init_session_window: init_session_window.max(1),
+        max_frame: max_frame.max(1024),
+        token: bytes(token_ptr, token_len).to_vec(),
+        session_token: session_token.to_vec(),
         version: crate::VERSION_MAX,
         max_datagram: crate::wire::MAX_DATAGRAM_V2,
         datagrams: flags & FLAG_DATAGRAMS != 0,
@@ -2509,5 +2569,107 @@ mod tests {
             "no `RESUME` was legal, so nothing was retained"
         );
         waf_client_free(handle);
+    }
+
+    /// §8.4 against §8.1: the two tokens a `HELLO` carries are different fields.
+    /// A host picking a session up has the **chain** token, which rides `session`
+    /// — the field a relay reads to join one — and the credential rides `token`.
+    /// A client built with only the credential joins nothing, which is exactly the
+    /// defect this export exists to make impossible to write by accident.
+    #[test]
+    fn a_client_built_from_a_session_token_presents_it_in_the_session_field() {
+        let session_token = b"sixteen-byte-tok";
+        let credential = b"credential";
+        let handle = unsafe {
+            waf_client_new_session(
+                256,
+                262_144,
+                8_388_608,
+                65_536,
+                session_token.as_ptr(),
+                session_token.len(),
+                credential.as_ptr(),
+                credential.len(),
+                FLAG_PRIMARY_RESUME,
+            )
+        };
+        assert_ne!(handle, 0);
+        let hello = out_frames(&output(handle));
+        assert_eq!(hello.len(), 1, "the offer is the whole of it");
+        assert_eq!(hello[0].0, frame::HELLO);
+        // A carrier that presents a token settles version 2 by itself, so the
+        // offer is written in the v2 caps encoding (§3.4).
+        let offer = crate::wire::hello::decode(&hello[0].3, crate::wire::caps::Encoding::V2)
+            .expect("the offer");
+        assert_eq!(
+            offer.session,
+            session_token.to_vec(),
+            "the chain token is what a relay joins a session by"
+        );
+        assert_eq!(
+            offer.token,
+            credential.to_vec(),
+            "and the credential is its own field"
+        );
+        waf_client_free(handle);
+
+        // An empty session token is not a session to pick up, and one past §8.4's
+        // 16 bytes could not be presented either: both answer 0, not a handle.
+        let long = [7u8; SESSION_TOKEN_MAX + 1];
+        assert_eq!(
+            unsafe {
+                waf_client_new_session(
+                    256,
+                    262_144,
+                    8_388_608,
+                    65_536,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    FLAG_PRIMARY_RESUME,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                waf_client_new_session(
+                    256,
+                    262_144,
+                    8_388_608,
+                    65_536,
+                    long.as_ptr(),
+                    long.len(),
+                    std::ptr::null(),
+                    0,
+                    FLAG_PRIMARY_RESUME,
+                )
+            },
+            0
+        );
+    }
+
+    /// §8.4: a token the encoder refuses must name its bound and produce **no**
+    /// `HELLO`, not a quiet empty one. The swallowing version sent a `HELLO` with
+    /// no payload, which reads on the wire as "a session that said nothing" and
+    /// passed a test that only looked at capabilities.
+    #[test]
+    fn an_offer_that_cannot_be_built_names_the_bound_and_sends_nothing() {
+        let cfg = crate::Config {
+            session_token: vec![7u8; SESSION_TOKEN_MAX + 1],
+            ..crate::Config::default()
+        };
+        let mut client = crate::Client::new(cfg);
+        let error = client
+            .connection_error_detail()
+            .expect("a session that could not offer says why");
+        assert_eq!(error.code, code::PROTOCOL_VIOLATION);
+        assert_eq!(error.reason, "session token over 16 bytes");
+        assert!(!client.is_ready(), "nothing was handshaken");
+        assert!(
+            out_frames(&client.take_output()).is_empty(),
+            "and not one `HELLO` went out"
+        );
     }
 }

@@ -73,6 +73,19 @@ impl Session {
         }
     }
 
+    /// §8.4: starts the chain with a token this session was handed rather than
+    /// issued. Only the first carrier can be seeded, and only once: a chain that
+    /// already holds a token has one the relay issued, and a second seed would
+    /// be a fork of it. `false` means the seed was refused and nothing changed.
+    pub fn seed_token(&mut self, token: Vec<u8>) -> bool {
+        if !self.next_token.is_empty() || token.is_empty() || token.len() > crate::client::MAX_TOKEN
+        {
+            return false;
+        }
+        self.next_token = token;
+        true
+    }
+
     /// The credential every carrier's `HELLO` presents (§8.1), bounded by §4.1.
     pub fn token(&self) -> &[u8] {
         &self.token[..self.token.len().min(crate::client::MAX_TOKEN)]

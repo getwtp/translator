@@ -24,6 +24,17 @@ Four additive exports and no changed one:
   relay's `HELLO` on the connection the client was created with. A host picking a
   session up has one transport, not two, and §7.1 asks nothing more of a recovery
   carrier than that ordering. The bit implies `WAF_FLAG_RESUME`.
+- **`waf_client_new_session(max_streams, init_stream_window, init_session_window,
+  max_frame, session_ptr, session_len, token_ptr, token_len, flags)`** — creates a
+  client whose first carrier presents a **session** token someone else was issued,
+  so the relay joins it to that session. It exists because a `HELLO` carries two
+  different tokens and they are not interchangeable: `session` is the chain token
+  a relay joins a session by (§8.4) and `token` is the credential it authenticates
+  (§8.1). `waf_client_new_flags` can only carry the second, so a host handed a
+  session had no way to say so and its `HELLO` started a fresh session instead.
+  The chain token is seeded into the session once (`Config::session_token`,
+  `Session::seed_token`, never a fork) and is bounded at **16 bytes**, which is
+  what §8.4 puts on the wire; an empty or longer one yields no handle.
 - **`waf_resume_adopt(handle, carrier, stream, recv_offset, sent_offset, flags)`**
   — adopts a retained stream this handle has never held, on the recovery carrier,
   so the `RESUME` that carrier sends names it. Adoption seeds what is *asked
@@ -37,6 +48,21 @@ Adoption on the primary happens before that carrier's `HELLO` settles the
 version, so a session that has not settled yet accepts one: if the answer is
 version 1, no `RESUME` was ever legal and the adopted id ends with
 `INVALID_STREAM` by name.
+
+Two defects the handoff found, both of a kind that hides:
+
+- **An offer that could not be built became a quiet one.** `handshake::offer`
+  ended with `hello::encode(...).unwrap_or_default()`, so any refusal — a session
+  token past its bound, for one — sent a `HELLO` with no payload, which reads on
+  the wire as a session that said nothing. It now returns the error, the client
+  records it as the session's end, and no frame goes out: `is_ready` stays false
+  and `connection_error_detail` names the bound.
+- **A carrier that presents a token is version 2, and its offer has to say so.**
+  The caps encoding is keyed on what the frame settles (§3.4), and a session token
+  settles version 2 by itself — a relay reads the encoding from the token's
+  presence. The offer was written in the v1 encoding until the session settled,
+  which a relay that had been handed a token could not parse; a first carrier that
+  presents one now writes the v2 encoding, and one that does not still writes v1.
 
 An adopted stream has no replay buffer here, so its `replay_base` starts at the
 offset the host says it sent: a relay that asks for bytes below that gets

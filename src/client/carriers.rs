@@ -79,7 +79,7 @@ impl Client {
             // code 0 is what this crate uses for that (AGENTS.md rule 3).
             return Err(Error::new(0, "no session token to attach with"));
         }
-        let hello = handshake::offer(&self.cfg, &mut self.session, datagrams);
+        let hello = handshake::offer(&self.cfg, &mut self.session, datagrams)?;
         let mut carrier = Carrier::new(self.cfg.init_session_window);
         carrier.datagrams = datagrams;
         carrier.resume_wanted = resume;

@@ -14,6 +14,12 @@ pub struct Config {
     pub init_session_window: u32,
     /// Largest frame payload we will accept.
     pub max_frame: u32,
+    /// §8.4: the token chain entry another host was issued and handed over, so
+    /// this client's first carrier presents it and joins *that* session instead
+    /// of starting one. Empty for a session this host begins. It is not the
+    /// credential: [`Config::token`] is what a relay authenticates, and a
+    /// tokenless relay never reads it.
+    pub session_token: Vec<u8>,
     /// Auth token, opaque to the protocol. v1 relays may ignore it.
     pub token: Vec<u8>,
     /// Highest version we offer in `HELLO` (draft 02 §2.2). `1` makes a v1-only
@@ -54,6 +60,7 @@ impl Default for Config {
             init_session_window: 8_388_608,
             max_frame: 65_536,
             token: Vec::new(),
+            session_token: Vec::new(),
             version: crate::VERSION_MAX,
             max_datagram: crate::wire::MAX_DATAGRAM_V2,
             datagrams: false,
