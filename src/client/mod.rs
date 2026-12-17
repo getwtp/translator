@@ -49,13 +49,30 @@ impl Client {
         // The host's first carrier is the transport it opened the session on, so
         // it is the one that says whether a datagram can be lost: a host that
         // created this client for datagrams is on a carrier that carries them.
-        let hello = handshake::offer(&cfg, &mut session, cfg.datagrams);
+        // §8.4: a session picked up on another host starts its chain with the
+        // token it was handed, so the first `HELLO` presents it and joins that
+        // session. Seeded before the offer, because the offer is what carries it.
+        if !cfg.session_token.is_empty() {
+            session.seed_token(cfg.session_token.clone());
+        }
+        let offer = handshake::offer(&cfg, &mut session, cfg.datagrams);
+
         let mut primary = Carrier::new(cfg.init_session_window);
         primary.datagrams = cfg.datagrams;
         primary.resume_wanted = cfg.primary_resume;
         primary.preface();
-        primary.queue(crate::frame::HELLO, 0, 0, &hello);
-        primary.hello_sent = true;
+        match offer {
+            Ok(hello) => {
+                primary.queue(crate::frame::HELLO, 0, 0, &hello);
+                primary.hello_sent = true;
+            }
+            Err(e) => {
+                // The session is over before it started, and it says why: a
+                // `HELLO` that could not be built must not become a quiet one.
+                // `is_ready` stays false and `connection_error` names the bound.
+                session.fail(crate::client::PeerError::new(e.code, e.message));
+            }
+        }
         let mut carriers = BTreeMap::new();
         carriers.insert(PRIMARY, primary);
         Self {
@@ -219,3 +236,7 @@ impl Client {
 
 /// §4.1 bounds the credential at 256 bytes.
 pub(crate) const MAX_TOKEN: usize = 256;
+
+/// §8.4: the chain token is exactly sixteen bytes on the wire, and the
+/// `HELLO` encoder refuses a longer one rather than truncating it.
+pub(crate) const SESSION_TOKEN_MAX: usize = 16;

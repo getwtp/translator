@@ -68,10 +68,11 @@ fn client_caps(webtransport: bool, datagrams: bool, resume: bool) -> Vec<Cap> {
 /// The `HELLO` this half sends on one carrier.
 ///
 /// A first carrier offers the version in [`Config::version`] and says nothing
-/// about a session; a later one presents the single-use token the last `HELLO`
-/// response issued and, because the session already knows it is v2, writes the
-/// version-2 caps encoding (§3.4, §8.4).
-pub(crate) fn offer(cfg: &Config, session: &mut Session, datagrams: bool) -> Vec<u8> {
+/// about a session unless it was handed one ([`Config::session_token`]); a later
+/// one presents the single-use token the last `HELLO` response issued. Either way
+/// a carrier that presents a token writes the version-2 caps encoding, because
+/// the token is what settles the version (§3.4, §8.4).
+pub(crate) fn offer(cfg: &Config, session: &mut Session, datagrams: bool) -> Result<Vec<u8>> {
     let settled_v2 = session.version() == Some(VERSION_V2);
     // §3.5: a carrier that carries datagrams is a WebTransport carrier, so the
     // datagram flag implies `3`; the config's own bit is what offers `3` on its
@@ -108,15 +109,25 @@ pub(crate) fn offer(cfg: &Config, session: &mut Session, datagrams: bool) -> Vec
             Vec::new()
         },
     };
-    let encoding = if settled_v2 {
+    // §3.4: the caps encoding is keyed on what the frame *settles*, and a
+    // session token settles version 2 by itself — a token only exists on a v2
+    // `HELLO`. So an offer that presents one is written in the v2 encoding even
+    // though this session has not settled yet, which is exactly the case a host
+    // picking a session up is in. Without the token, the first carrier still
+    // writes v1, so no v1 relay ever parses a v2 list.
+    let encoding = if settled_v2 || !h.session.is_empty() {
         Encoding::V2
     } else {
         Encoding::V1
     };
-    // Every field above is inside the encoder's limits by construction: the token
-    // is cut to 256, the caps values are one byte each, and a version below 2
-    // sends no datagrams.
-    hello::encode(&h, encoding).unwrap_or_default()
+    // Every field above is inside the encoder's limits by construction — the
+    // credential is cut to §4.1's 256, the caps values are one byte each, and a
+    // version below 2 sends no datagrams — except the session token, which a
+    // host can now supply and the encoder bounds at §8.4's 16. A refusal is
+    // returned, never swallowed: an empty `HELLO` says "nothing happened" and
+    // looks exactly like a session that is merely quiet, which is how a bad
+    // handoff token passed a test that only looked at capabilities.
+    hello::encode(&h, encoding)
 }
 
 impl Client {
