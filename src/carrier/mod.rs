@@ -82,6 +82,13 @@ pub struct Carrier {
     /// §7.1: the carrier MAY carry nothing but `RESUME` until `RESUMED`
     /// answers it, and until then no new stream may be opened here.
     pub awaiting_resumed: bool,
+    /// §7.2, translator#60: a `FIN` queued here with the offset in `out` at
+    /// which it ends, so the host handing the bytes over is what marks it
+    /// *written*. A frame still here when the transport dies was never sent.
+    fin_frames: Vec<(u32, usize)>,
+    /// Bytes of `out` this carrier has handed to the host, counted from its first
+    /// byte, which keeps a `FIN`'s recorded offset valid across drains.
+    delivered: usize,
 }
 
 impl Carrier {
@@ -103,6 +110,8 @@ impl Carrier {
             resume_wanted: false,
             resume_sent: false,
             awaiting_resumed: false,
+            fin_frames: Vec::new(),
+            delivered: 0,
         }
     }
 
@@ -118,6 +127,60 @@ impl Carrier {
 
     pub fn preface(&mut self) {
         self.out.extend_from_slice(frame::PREFACE);
+    }
+
+    /// Queues a stream's `FIN` and records where it ends, so
+    /// [`Carrier::fins_written`] can answer whether the host has actually been
+    /// handed it. Queuing is not sending: a carrier that dies with the frame
+    /// still here sent nothing, and the stream keeps owing the end.
+    pub fn queue_fin(&mut self, stream: u32) {
+        if self.life == Life::Closed {
+            return;
+        }
+        frame::put_frame(&mut self.out, frame::FIN, 0, stream, &[]);
+        self.fin_frames
+            .push((stream, self.delivered + self.out.len()));
+    }
+
+    /// True while this stream's `FIN` is queued here and still undelivered: the
+    /// end is already on its way, and queuing it twice would put two on the wire.
+    pub fn fin_queued(&self, stream: u32) -> bool {
+        self.fin_frames.iter().any(|(id, _)| *id == stream)
+    }
+
+    /// Hands everything queued to the host, in one piece.
+    pub fn take_out(&mut self) -> Vec<u8> {
+        let out = std::mem::take(&mut self.out);
+        self.delivered += out.len();
+        out
+    }
+
+    /// Records `bytes` taken off the front by a drain, so offsets recorded for
+    /// a `FIN` still say where in the stream of delivered bytes it ends.
+    pub fn drained(&mut self, bytes: usize) {
+        self.delivered += bytes;
+    }
+
+    /// The streams whose `FIN` is now in the bytes the host has been given.
+    pub fn fins_written(&mut self) -> Vec<u32> {
+        let upto = self.delivered;
+        let mut written = Vec::new();
+        self.fin_frames.retain(|(id, end)| {
+            if *end <= upto {
+                written.push(*id);
+                false
+            } else {
+                true
+            }
+        });
+        written
+    }
+
+    /// §8.6: the host's transport is gone. Every frame it had not been handed
+    /// went with it, `FIN`s included, so nothing more is owed here.
+    pub fn discard_out(&mut self) {
+        self.out.clear();
+        self.fin_frames.clear();
     }
 
     /// True while this carrier accepts new streams (§4.7, §8.6).

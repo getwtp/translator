@@ -62,8 +62,12 @@ impl Client {
                 stream: *id,
                 recv_offset: s.recv_offset,
                 sent_offset: s.sent_offset,
+                // §7.2: `FIN_SENT` is what this side *put on a carrier*. A `FIN`
+                // still queued on one that died was never sent, and claiming it
+                // here is how the relay came to believe the origin had its end
+                // (translator#60).
                 flags: (if s.fin_recv { resume::FIN_RECEIVED } else { 0 })
-                    | (if s.fin_sent { resume::FIN_SENT } else { 0 }),
+                    | (if s.fin_written { resume::FIN_SENT } else { 0 }),
                 // Only `RESUMED` names a code: a stream still in the table has
                 // not been reset, on either side.
                 code: 0,
@@ -128,11 +132,19 @@ impl Client {
             let Some(stream) = self.session.stream_mut(entry.stream) else {
                 continue;
             };
-            stream.rebind(carrier, peer_window, our_stream_window);
             // §7.4: everything above the offset the relay reported is owed
             // again, from the replay buffer. A gap below what this side kept is
             // this side's limit, not the peer's fault, and the code says so.
-            if stream.rewind_for_resume(entry.recv_offset).is_none() {
+            let Some(owed) = stream.rewind_for_resume(entry.recv_offset) else {
+                self.answer(carrier, entry.stream, code::INTERNAL);
+                self.end_locally(entry.stream, code::INTERNAL);
+                continue;
+            };
+            // §7.4, ratified: the window `RESUMED` reports is the stream's
+            // *total*, so a recovery that would not fit inside it is refused
+            // rather than accumulated — this side's limit again, hence
+            // `INTERNAL`, and the stream's rather than the session's fault.
+            if !stream.rebind(carrier, peer_window, our_stream_window, owed) {
                 self.answer(carrier, entry.stream, code::INTERNAL);
                 self.end_locally(entry.stream, code::INTERNAL);
                 continue;
@@ -145,9 +157,18 @@ impl Client {
                 self.answer(carrier, entry.stream, why);
                 continue;
             }
-            if entry.flags & resume::FIN_RECEIVED != 0 {
+            // §7.3, §7.2: the flags are the reporter's own view. bit1 is the
+            // relay's `FIN` — the end that reaches this side's reads — and bit0 is
+            // the relay *receiving* this side's, which never ended a read here.
+            if entry.flags & resume::FIN_SENT != 0 {
                 stream.fin_recv = true;
             }
+            // §7.4, translator#60: whether this side's `FIN` arrived is the
+            // relay's to answer, so its bit0 is the authority and this side's
+            // belief is not. Clearing `fin_written` where it says otherwise is
+            // what makes `flush` re-derive the end below, behind the bytes the
+            // stream still owes, instead of assuming the dead carrier wrote it.
+            stream.fin_written = entry.flags & resume::FIN_RECEIVED != 0;
             answered.push(entry.stream);
         }
 
@@ -166,7 +187,12 @@ impl Client {
             self.close_carrier(old);
         }
         for id in answered {
+            // Flushes what is owed, and writes the `FIN` behind it when this side
+            // ended the stream and the relay has not seen that end.
             self.flush(id);
+            if self.session.stream(id).is_some_and(|s| s.is_done()) {
+                self.finish(id, None);
+            }
         }
         Ok(())
     }
@@ -211,11 +237,22 @@ impl Client {
     }
 
     /// §7.4, §7.6: how many bytes this side still holds for one stream's
-    /// retransmission. It never exceeds the peer's initial stream window, which
-    /// is the bound §3.5.2 puts on the buffer; `None` for an id this side does
-    /// not have.
+    /// retransmission. It never exceeds the stream's window, because the bytes
+    /// held are spent against it — a resume hands the stream a total, not a
+    /// second allowance (translator#63). `None` for an id this side does not have.
     pub fn retained_bytes(&self, id: StreamId) -> Option<usize> {
         self.session.stream(id).map(|s| s.retained())
+    }
+
+    /// §7.4, translator#60: whether this side still owes the peer the end of a
+    /// stream — the application half-closed it and no carrier has been handed
+    /// the `FIN` since. This is the state that outlives a carrier, so it is what
+    /// a host can log to see the end re-derived after `RESUMED` rather than
+    /// assumed sent. `None` for an id this session does not hold.
+    pub fn fin_owed(&self, id: StreamId) -> Option<bool> {
+        self.session
+            .stream(id)
+            .map(|s| s.origin_ended && !s.fin_written)
     }
 }
 

@@ -124,12 +124,16 @@ impl Client {
         self.carriers.get(&carrier).and_then(|c| c.version)
     }
 
-    /// Takes everything queued for one carrier.
+    /// Takes everything queued for one carrier. What leaves this way is what the
+    /// host will put on its transport, so a `FIN` among those bytes is *written*
+    /// from here on (§7.2, translator#60).
     pub fn take_carrier_output(&mut self, carrier: CarrierId) -> Vec<u8> {
-        match self.carriers.get_mut(&carrier) {
-            Some(c) => std::mem::take(&mut c.out),
-            None => Vec::new(),
-        }
+        let out = match self.carriers.get_mut(&carrier) {
+            Some(c) => c.take_out(),
+            None => return Vec::new(),
+        };
+        self.fins_written(carrier);
+        out
     }
 
     /// Frames queued for one carrier, so a host can size the buffer it hands to
@@ -170,6 +174,8 @@ impl Client {
             from += used;
         }
         c.out.drain(..from);
+        c.drained(from);
+        self.fins_written(carrier);
         written
     }
 
@@ -197,7 +203,7 @@ impl Client {
     pub fn close_carrier(&mut self, carrier: CarrierId) {
         if let Some(c) = self.carriers.get_mut(&carrier) {
             c.close();
-            c.out.clear();
+            c.discard_out();
         }
     }
 

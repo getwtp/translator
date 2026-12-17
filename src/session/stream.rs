@@ -34,7 +34,19 @@ pub struct Stream {
     /// fresh window was adopted. That window is the credit for them, so reading
     /// one back grants the peer nothing.
     covered: usize,
-    pub fin_sent: bool,
+    /// §6: the application half-closed the stream. This is *the origin ended* —
+    /// a fact about this side's own send direction, recorded when [`crate::Client::fin`]
+    /// is called and never cleared by a carrier's death.
+    ///
+    /// It is deliberately not the same bit as [`Stream::fin_written`]: an end
+    /// that has been decided is not an end that has gone out, and a `RESUMED`
+    /// that follows a lost carrier has to tell the two apart (translator#60).
+    pub origin_ended: bool,
+    /// §7.2: the `FIN` was handed to a carrier's transport, which is the most
+    /// this side can know about it — WTP has no acknowledgement for a `FIN`. A
+    /// `RESUME` reports this bit, never [`Stream::origin_ended`], because a
+    /// frame still queued on a carrier that died was never sent.
+    pub fin_written: bool,
     pub fin_recv: bool,
     /// Set once a read has answered `Ok(0)`: the end of the stream has been
     /// handed to the application, so the stream stops being readable.
@@ -42,14 +54,17 @@ pub struct Stream {
     /// §7.2: bytes put on a carrier, in order. What a `RESUME` reports, and the
     /// end of the replay buffer §7.4 retransmits from.
     pub sent_offset: u32,
-    /// §3.5.2, §7.4: the peer's initial stream window, which is what bounds the
-    /// replay buffer: bytes it has not confirmed consuming can never exceed it.
-    peer_init_window: u32,
     /// §7.4: bytes this side handed to a carrier and has not yet confirmation
     /// for, oldest first, beginning at `replay_base`. It is exactly the range a
-    /// resume may have to replay, and never grows past `peer_init_window`.
+    /// resume may have to replay.
     replay: Vec<u8>,
     replay_base: u32,
+    /// §7.4: the offset the peer has confirmed it consumed, counted from the
+    /// `WINDOW` grants it made and from the offset a `RESUMED` reports. It is the
+    /// only thing that releases a byte from [`Stream::replay`] — a fresh window
+    /// does not, because a window is credit for what may still be sent and not a
+    /// statement about what arrived (translator#63).
+    consumed: u32,
     /// §7.4: bytes at the front of `pending` that the current carrier has not
     /// been charged for yet — a retransmission after a resume, or a write whose
     /// carrier went away before it was flushed. They are charged as they go out,
@@ -79,13 +94,14 @@ impl Stream {
             recv_window: our_recv_window,
             recv_consumed: 0,
             covered: 0,
-            fin_sent: false,
+            origin_ended: false,
+            fin_written: false,
             fin_recv: false,
             eof_seen: false,
             sent_offset: 0,
-            peer_init_window,
             replay: Vec::new(),
             replay_base: 0,
+            consumed: 0,
             resent: 0,
             recv_offset: 0,
             kind,
@@ -110,8 +126,11 @@ impl Stream {
             sent_offset,
             recv_offset,
             replay_base: sent_offset,
+            // The other host ended the stream there and wrote a `FIN` for it. What
+            // it cannot say is whether that `FIN` arrived: only a `RESUMED` can.
+            origin_ended: flags & crate::wire::resume::FIN_SENT != 0,
+            fin_written: flags & crate::wire::resume::FIN_SENT != 0,
             fin_recv: flags & crate::wire::resume::FIN_RECEIVED != 0,
-            fin_sent: flags & crate::wire::resume::FIN_SENT != 0,
             ..Self::new(carrier, peer_init_window, our_recv_window, Kind::Tcp)
         }
     }
@@ -147,7 +166,7 @@ impl Stream {
     /// reset stream never waits for this; it leaves the table immediately. A
     /// done stream holds no slot and no credit.
     pub fn is_done(&self) -> bool {
-        self.fin_sent && self.fin_recv && self.rx.is_empty()
+        self.fin_written && self.fin_recv && self.rx.is_empty()
     }
 
     /// True when a read would not block: bytes are buffered, or the peer's end
@@ -197,6 +216,12 @@ impl Stream {
             return false;
         }
         self.send_window += increment;
+        // A grant is credit the peer no longer needs because it consumed those
+        // bytes: it is both the allowance and the confirmation, and it is the
+        // only thing that says which bytes this side may drop.
+        if increment > 0 {
+            self.consumed = self.consumed.saturating_add(increment as u32);
+        }
         self.trim_replay();
         true
     }
@@ -207,31 +232,45 @@ impl Stream {
 
     /// §7.5, §9.4: a resumed stream moves to another carrier and takes that
     /// carrier's windows. Its id, its offsets and its buffers stay its own; only
-    /// where its bytes go changes, and it starts on fresh credit.
+    /// where its bytes go changes.
     ///
-    /// §7.4 "A stream resumed onto a carrier starts with that carrier's
-    /// `init_stream_window` and `init_session_window`" is the half that sets the
-    /// receive ledger to the window this side advertised on the new carrier:
-    /// the relay's send side starts at exactly that window, so refusing a frame
-    /// it is entitled to send is a `FLOW_CONTROL_ERROR` across the seam.
+    /// §7.4's "a stream resumed onto a carrier starts with that carrier's
+    /// `init_stream_window`" is a window *total*, never an allowance added to
+    /// what either side already holds — the rule the draft owner ratified for
+    /// translator#63 — and both windows answer to it here:
     ///
-    /// §7.4 "Retransmission runs on fresh credit" is the half that says the
-    /// bytes already buffered earn nothing back: they were credit the old
-    /// window accounted for, and the fresh window is the credit for the buffer
-    /// they occupy now. Reading them back into `recv_window` would hand the
-    /// peer more than the window it was given, and the grant pending from before
-    /// the seam is subsumed by that fresh window rather than added to it.
-    pub fn rebind(&mut self, carrier: CarrierId, peer_init_window: u32, our_recv_window: u32) {
+    /// - send: `owed` bytes above the offset the peer reported still have to go
+    ///   out, so a total window that cannot take them cannot be honoured by
+    ///   retransmitting part of the stream. `false` is that stream's fault.
+    /// - receive: the bytes this side holds unread are already spent against the
+    ///   window it advertises, so only the rest of that window is left. Held
+    ///   bytes above it cannot be covered at all — the same fault, from the
+    ///   other direction.
+    ///
+    /// Reading either fresh window in without netting what is held out of it is
+    /// what let 200 resumes retain 200 windows, one stale window per resume.
+    pub fn rebind(
+        &mut self,
+        carrier: CarrierId,
+        peer_init_window: u32,
+        our_recv_window: u32,
+        owed: u32,
+    ) -> bool {
+        if owed > peer_init_window || self.rx.len() > our_recv_window as usize {
+            return false;
+        }
         self.carrier = carrier;
+        // What is owed is charged as it is re-sent, so the retransmission and the
+        // bytes after it together never exceed the one window.
         self.send_window = peer_init_window as i64;
-        self.peer_init_window = peer_init_window;
         // Nothing queued has been charged against this carrier, and the bytes a
         // retransmission adds are charged the same way, so they share one count.
         self.resent = self.pending.len() as u32;
 
-        self.recv_window = our_recv_window;
+        self.recv_window = our_recv_window - self.rx.len() as u32;
         self.recv_consumed = 0;
         self.covered = self.rx.len();
+        true
     }
 
     /// Takes at most `max` bytes off the front of the send queue. What leaves
@@ -251,22 +290,18 @@ impl Stream {
         Some(chunk)
     }
 
-    /// §7.4: what the peer has confirmed it consumed. Every `WINDOW` grant is
-    /// credit it no longer needs because it consumed those bytes, so the byte it
-    /// can never ask to replay again is `sent + remaining - initial`; everything
-    /// below that leaves the buffer. The consequence is the bound §3.5.2 states:
-    /// what is retained is at most `initial - remaining`, never the transfer.
+    /// §7.4: drops everything the peer has confirmed consuming, and nothing
+    /// else. That confirmation is [`Stream::consumed`] — a `WINDOW` grant or the
+    /// offset a `RESUMED` reported — never the size of a window: a window is
+    /// credit for bytes that may still be sent, and reading it as an
+    /// acknowledgement of bytes already sent released a buffer the peer had not
+    /// received.
     fn trim_replay(&mut self) {
-        let remaining = self.send_window.max(0) as u32;
-        let consumed = self
-            .sent_offset
-            .saturating_add(remaining)
-            .saturating_sub(self.peer_init_window);
-        if consumed <= self.replay_base {
+        let confirmed = self.consumed.min(self.sent_offset);
+        if confirmed <= self.replay_base {
             return;
         }
-        let drop = (consumed - self.replay_base) as usize;
-        let drop = drop.min(self.replay.len());
+        let drop = ((confirmed - self.replay_base) as usize).min(self.replay.len());
         self.replay.drain(..drop);
         self.replay_base += drop as u32;
     }
@@ -281,12 +316,22 @@ impl Stream {
     /// above it is owed again, so it goes back to the front of the send queue with
     /// the offsets rewound — the same bytes, sent once more from where the peer
     /// can still accept them. `None` means the gap is below what this side kept.
-    pub fn rewind_for_resume(&mut self, recv_offset: u32) -> Option<()> {
-        if recv_offset >= self.sent_offset {
-            return Some(());
-        }
+    ///
+    /// The answer is how many bytes are owed, which is what a recovery has to fit
+    /// inside the window it was given (§7.4, translator#63).
+    ///
+    /// §7.6 lets this side drop everything below the offset the peer reports as
+    /// received, so those bytes leave the buffer here rather than waiting for a
+    /// `WINDOW` that may never come: they are behind the peer, and keeping them
+    /// would charge the fresh window for bytes it does not have to carry again.
+    pub fn rewind_for_resume(&mut self, recv_offset: u32) -> Option<u32> {
         if recv_offset < self.replay_base {
             return None;
+        }
+        self.consumed = self.consumed.max(recv_offset);
+        self.trim_replay();
+        if recv_offset >= self.sent_offset {
+            return Some(0);
         }
         let at = (recv_offset - self.replay_base) as usize;
         let owed: Vec<u8> = self.replay.drain(at..).collect();
@@ -298,9 +343,10 @@ impl Stream {
         let mut pending = owed;
         pending.extend_from_slice(&self.pending);
         self.pending = pending;
-        self.resent += self.sent_offset - recv_offset;
+        let owed = self.sent_offset - recv_offset;
+        self.resent += owed;
         self.sent_offset = recv_offset;
-        Some(())
+        Some(owed)
     }
 
     /// Accepts bytes from the peer, enforcing the window we granted.

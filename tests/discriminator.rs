@@ -558,31 +558,40 @@ fn behind_a_drop(buffered: usize) -> (Client, u32, u32, Vec<u8>) {
 
 /// translator#45 is timing-dependent: it appears only when the host is behind
 /// at the drop, with bytes received and unread when `RESUMED` adopts the
-/// relay's fresh window. The other resume tests keep the client drained, so
-/// their receive window is whole at the seam and the missing half of `rebind`
-/// is invisible. Here the whole first window is still unread.
+/// carrier's window. The other resume tests keep the client drained, so their
+/// receive window is whole at the seam.
+///
+/// §7.4 as the draft owner ratified it for translator#63: the window a resume
+/// hands the stream is the stream's **total**, so the whole first window still
+/// unread at the seam is already spent against it. A relay that reads the same
+/// fresh window as additional credit sends a second window the client cannot
+/// hold, and the client says so with `FLOW_CONTROL_ERROR` on that stream — the
+/// alternative is a buffer that grows by one window per resume.
 #[test]
-fn a_client_behind_at_the_seam_accepts_the_relays_fresh_window() {
+fn a_client_behind_at_the_seam_has_already_spent_the_window() {
     let window = 262_144usize; // `Config::default().init_stream_window`
     let (mut c, a, second, before) = behind_a_drop(window);
 
-    let (wire, after) = peer_stream(a, window, 0xa5, true);
-    c.on_carrier_bytes(second, &wire)
-        .expect("the relay's first fresh window must be accepted");
+    let (wire, _after) = peer_stream(a, window, 0xa5, true);
+    let err = c
+        .on_carrier_bytes(second, &wire)
+        .expect_err("a second window on top of the buffer is not credit");
+    assert_eq!(err.code, code::FLOW_CONTROL_ERROR);
+    assert_eq!(
+        c.connection_error(),
+        None,
+        "a stream's window, not the session's"
+    );
 
     let mut got = Vec::new();
     let mut buf = [0u8; 65_536];
-    loop {
-        match c.read(a, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => got.extend_from_slice(&buf[..n]),
-            Err(e) => panic!("read after the seam: {e:?}"),
+    while let Ok(n) = c.read(a, &mut buf) {
+        if n == 0 {
+            break;
         }
+        got.extend_from_slice(&buf[..n]);
     }
-    let mut want = before;
-    want.extend_from_slice(&after);
-    assert_eq!(got, want, "the stream is byte-exact across the seam");
-    assert_eq!(c.connection_error(), None);
+    assert_eq!(got, before, "the buffer the client brought is byte-exact");
 }
 
 /// §7.4: a resumed stream starts on the fresh window and that window is the
@@ -608,4 +617,388 @@ fn bytes_buffered_before_the_seam_do_not_earn_a_second_grant() {
             .all(|(kind, _, stream, _)| *kind != frame::WINDOW || *stream != a),
         "a byte buffered across the seam was granted twice: {sent:?}"
     );
+}
+
+/// A relay `HELLO` with a chosen per-stream window, so a stream can be resumed
+/// onto a carrier that does not offer the one it lost.
+fn relay_with_stream_window(session: &[u8], session_window: u32, stream_window: u32) -> Vec<u8> {
+    let h = wtp::wire::hello::Hello {
+        version: wtp::wire::VERSION_V2,
+        session: session.to_vec(),
+        token: Vec::new(),
+        max_streams: 256,
+        init_stream_window: stream_window,
+        init_session_window: session_window,
+        max_frame: 65_536,
+        max_datagram: wtp::wire::MAX_DATAGRAM_V2,
+        caps: {
+            let mut caps = vec![cap(CARRIER, false, &[1])];
+            caps.extend_from_slice(&resume_caps());
+            caps
+        },
+    };
+    let mut out = frame::PREFACE.to_vec();
+    frame::put_frame(
+        &mut out,
+        frame::HELLO,
+        0,
+        0,
+        &wtp::wire::hello::encode(&h, wtp::wire::caps::Encoding::V2).unwrap(),
+    );
+    out
+}
+
+/// A stream with `len` bytes already handed to the carrier it lost, then that
+/// carrier gone and a recovery carrier attached and settled on `token` with its
+/// own window. Returns the client, the stream, the recovery carrier, and the
+/// `RESUME` it wrote.
+fn dropped_after(
+    len: usize,
+    window: u32,
+    recovery_window: u32,
+    token: &[u8],
+) -> (Client, u32, u32, Vec<u8>) {
+    let mut c = Client::new(Config {
+        resume: true,
+        ..Config::default()
+    });
+    c.take_output();
+    c.on_bytes(&relay_with_stream_window(b"tok-1", 65_536, window))
+        .unwrap();
+    let a = c.open("a.example", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    assert_eq!(c.write(a, &vec![0x11u8; len]).unwrap(), len);
+    c.take_output();
+    c.close_carrier(c.primary_carrier());
+
+    let second = c.attach_resume().unwrap();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(
+        second,
+        &relay_with_stream_window(token, 65_536, recovery_window),
+    )
+    .unwrap();
+    let (kind, _, _, payload) = only_frame(&c.take_carrier_output(second));
+    assert_eq!(kind, frame::RESUME);
+    (c, a, second, payload)
+}
+
+/// The answer to `RESUME` for one stream, as the relay would write it:
+/// `recv_offset` is what the relay received from the client and `sent_offset`
+/// what it sent.
+fn resumed(id: u32, recv_offset: u32, sent_offset: u32, flags: u8) -> Vec<u8> {
+    one(
+        frame::RESUMED,
+        0,
+        0,
+        &resume::encode(&[resume::StreamState {
+            stream: id,
+            recv_offset,
+            sent_offset,
+            flags,
+            code: 0,
+        }])
+        .unwrap(),
+    )
+}
+
+#[test]
+fn bytes_the_relay_never_received_survive_two_resumes() {
+    // §7.4: only what the peer confirms releases a byte, and a resume that
+    // reports nothing received releases nothing. Sending a whole window and
+    // losing the carrier twice is the ordinary lossy-link case: the second
+    // retransmission has to still have the bytes.
+    let window = 4096u32;
+    let (mut c, a, second, _) = dropped_after(window as usize, window, window, b"tok-2");
+    c.on_carrier_bytes(second, &resumed(a, 0, 0, 0)).unwrap();
+    let first = frames(&c.take_carrier_output(second));
+    assert_eq!(first.len(), 1);
+    assert_eq!((first[0].0, first[0].2), (frame::DATA, a));
+    assert_eq!(first[0].3.len(), window as usize);
+    assert_eq!(
+        c.retained_bytes(a),
+        Some(window as usize),
+        "nothing confirmed, so nothing released"
+    );
+
+    // The same carrier dies again with the retransmission unconfirmed.
+    c.close_carrier(second);
+    let third = c.attach_resume().unwrap();
+    c.take_carrier_output(third);
+    c.on_carrier_bytes(third, &relay_with_stream_window(b"tok-3", 65_536, window))
+        .unwrap();
+    c.take_carrier_output(third);
+    c.on_carrier_bytes(third, &resumed(a, 0, 0, 0)).unwrap();
+
+    let sent = frames(&c.take_carrier_output(third));
+    assert_eq!(
+        sent.iter().map(|f| f.0).collect::<Vec<_>>(),
+        vec![frame::DATA],
+        "the bytes are owed again, not a RESET: {sent:?}"
+    );
+    assert_eq!(sent[0].3, vec![0x11u8; window as usize]);
+    assert_eq!(c.connection_error(), None);
+}
+
+#[test]
+fn a_recovery_that_would_not_fit_the_reported_window_is_an_internal_stream_fault() {
+    // §7.4, ratified: "a recovery that would exceed it is refused rather than
+    // accumulated". The stream held one window when it lost its carrier, and the
+    // carrier it resumes onto offers half of that: the bytes it owes cannot be
+    // carried, so the stream ends instead of resuming with part of its tail. The
+    // cause is this side's retention limit, so the code is `INTERNAL`, and the
+    // fault is the stream's rather than the session's.
+    let window = 4096u32;
+    let (mut c, a, second, _) = dropped_after(window as usize, window, window / 2, b"tok-2");
+    c.on_carrier_bytes(second, &resumed(a, 0, 0, 0)).unwrap();
+
+    let sent = frames(&c.take_carrier_output(second));
+    assert_eq!(
+        sent.len(),
+        1,
+        "one answer, and it is not the stream: {sent:?}"
+    );
+    assert_eq!((sent[0].0, sent[0].2), (frame::RESET, a));
+    assert_eq!(
+        u16::from_le_bytes([sent[0].3[0], sent[0].3[1]]),
+        code::INTERNAL,
+        "this side's retention limit, not the peer's fault"
+    );
+    assert_eq!(c.poll().closed, vec![(a, code::INTERNAL)]);
+    assert_eq!(c.connection_error(), None, "the session survived");
+}
+
+#[test]
+fn many_resumes_behind_a_slow_reader_do_not_grow_what_is_retained() {
+    // translator#63, measured. The application never reads, so every byte the
+    // relay sends stays in the client; each resume used to hand the stream a
+    // fresh receive window on top of the buffer already held, so the buffer grew
+    // by one window per resume — 200 resumes retained 200 windows.
+    //
+    // The bound is one window: what the client holds is spent against the window
+    // it advertises, and a relay that sends more than the rest of it is refused
+    // rather than buffered.
+    fn retained_after(resumes: usize, window: u32) -> usize {
+        let mut c = Client::new(Config {
+            resume: true,
+            // The window this side advertises, which is the one its held bytes
+            // are spent against.
+            init_stream_window: window,
+            ..Config::default()
+        });
+        c.take_output();
+        c.on_bytes(&relay_with_stream_window(b"tok-1", 8 << 20, window))
+            .unwrap();
+        let a = c.open("a.example", 443, ConnectOpts::default()).unwrap();
+        c.take_output();
+
+        let filler = vec![0x33u8; window as usize];
+        let mut carrier = c.primary_carrier();
+        for round in 0..resumes {
+            let relay_token = format!("tok-{}", round + 2).into_bytes();
+            let wire = one(frame::DATA, 0, a, &filler);
+            if c.on_carrier_bytes(carrier, &wire).is_err() {
+                // The window is full. That is the answer the bound gives, and it
+                // is the same answer however many resumes follow.
+                break;
+            }
+            let sent = c.pending_resume_entries()[0].recv_offset;
+            c.close_carrier(carrier);
+            let next = c.attach_resume().unwrap();
+            c.take_carrier_output(next);
+            c.on_carrier_bytes(
+                next,
+                &relay_with_stream_window(&relay_token, 8 << 20, window),
+            )
+            .unwrap();
+            c.take_carrier_output(next);
+            c.on_carrier_bytes(next, &resumed(a, 0, sent, 0)).unwrap();
+            c.take_carrier_output(next);
+            assert_eq!(c.pending_resume_entries()[0].recv_offset, sent);
+            carrier = next;
+        }
+
+        let mut total = 0usize;
+        let mut buf = [0u8; 65_536];
+        loop {
+            match c.read(a, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(c.connection_error(), None, "the session survived");
+        total
+    }
+
+    let window = 1024u32;
+    let twenty = retained_after(20, window);
+    let two_hundred = retained_after(200, window);
+    assert_eq!(
+        twenty, two_hundred,
+        "retention grew with the number of resumes: {twenty} after 20, {two_hundred} after 200"
+    );
+    assert!(
+        two_hundred <= window as usize,
+        "the client retained {two_hundred} bytes on a {window}-byte window"
+    );
+    assert_eq!(
+        two_hundred, window as usize,
+        "and it retained the window it was given, not less"
+    );
+}
+
+#[test]
+fn a_fin_that_never_left_the_carrier_is_written_after_resumed() {
+    // translator#60: queuing a `FIN` is not sending one. The application ended
+    // the stream, the frames were still in this side's hands when the transport
+    // died, and the relay's answer says it has no end for the stream — so the end
+    // comes from what this side knows ended, not from what a dead carrier was
+    // asked to write. Without the `FIN` the relay never half-closes the origin
+    // and the far end waits for a body that already finished.
+    let mut c = resuming_client(b"tok-1", &resume_caps());
+    let a = c.open("a.example", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    assert_eq!(c.write(a, b"four").unwrap(), 4);
+    c.fin(a).unwrap();
+    assert_eq!(
+        c.fin_owed(a),
+        Some(true),
+        "the end is decided and not written"
+    );
+    // Nothing is drained: the `DATA` and the `FIN` are both still queued when the
+    // host's transport dies, so neither ever went out.
+    c.close_carrier(c.primary_carrier());
+
+    let second = c.attach_resume().unwrap();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(second, &v2_relay(b"tok-2", &resume_caps(), 65_536))
+        .unwrap();
+    let (_, _, _, payload) = only_frame(&c.take_carrier_output(second));
+    let entries = resume::decode(&payload).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].sent_offset, 4, "the bytes it had queued");
+    assert_eq!(
+        entries[0].flags & resume::FIN_SENT,
+        0,
+        "a FIN still queued on a dead carrier was never sent"
+    );
+
+    c.on_carrier_bytes(second, &resumed(a, 0, 0, 0)).unwrap();
+    let sent = frames(&c.take_carrier_output(second));
+    assert_eq!(
+        sent.iter().map(|f| f.0).collect::<Vec<_>>(),
+        vec![frame::DATA, frame::FIN],
+        "the bytes first, then the end this stream owes: {sent:?}"
+    );
+    assert_eq!(sent[0].3, b"four");
+    assert_eq!(sent[1].2, a);
+    assert_eq!(c.connection_error(), None);
+}
+
+#[test]
+fn a_fin_the_relay_reports_is_not_written_again() {
+    // The control for the case above: the relay's `RESUMED` is the authority on
+    // whether the end arrived, in both directions. bit0 is a `FIN` it received —
+    // this side's end, already there — and bit1 is its own, which is what ends a
+    // read here. Neither may be inferred.
+    let mut c = resuming_client(b"tok-1", &resume_caps());
+    let a = c.open("a.example", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    assert_eq!(c.write(a, b"four").unwrap(), 4);
+    c.fin(a).unwrap();
+    assert_eq!(c.fin_owed(a), Some(true));
+    // The host drains its transport here, so the `FIN` is written and the stream
+    // is retired: both directions were already closed by the time this runs.
+    let first = frames(&c.take_output());
+    assert_eq!(
+        c.fin_owed(a),
+        Some(false),
+        "the host was handed it, so nothing is owed"
+    );
+    assert_eq!(
+        first.iter().map(|f| f.0).collect::<Vec<_>>(),
+        vec![frame::DATA, frame::FIN]
+    );
+    c.close_carrier(c.primary_carrier());
+
+    let second = c.attach_resume().unwrap();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(second, &v2_relay(b"tok-2", &resume_caps(), 65_536))
+        .unwrap();
+    let (_, _, _, payload) = only_frame(&c.take_carrier_output(second));
+    let entries = resume::decode(&payload).unwrap();
+    assert_eq!(
+        entries[0].flags & resume::FIN_SENT,
+        resume::FIN_SENT,
+        "a FIN the host was handed is reported as sent"
+    );
+
+    c.on_carrier_bytes(
+        second,
+        &one(
+            frame::RESUMED,
+            0,
+            0,
+            &resume::encode(&[resume::StreamState {
+                stream: a,
+                recv_offset: 4,
+                sent_offset: 0,
+                flags: resume::FIN_RECEIVED,
+                code: 0,
+            }])
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    let sent = frames(&c.take_carrier_output(second));
+    assert!(
+        sent.iter().all(|f| f.0 != frame::FIN),
+        "the relay has the end: writing it again is a second answer: {sent:?}"
+    );
+}
+
+#[test]
+fn a_fin_is_written_behind_the_bytes_it_ends() {
+    // §2, §6: a `FIN` says the stream's bytes are over, so it may not overtake
+    // them. A recovery that owes more than the new carrier's session window can
+    // take at once leaves bytes queued, and the end has to wait for them rather
+    // than being written on top of a half-sent stream.
+    let mut c = Client::new(Config {
+        resume: true,
+        ..Config::default()
+    });
+    c.take_output();
+    c.on_bytes(&relay_with_stream_window(b"tok-1", 65_536, 8))
+        .unwrap();
+    let a = c.open("a.example", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    assert_eq!(c.write(a, b"01234567").unwrap(), 8);
+    c.fin(a).unwrap();
+    c.take_output();
+    c.close_carrier(c.primary_carrier());
+
+    // The recovery carrier carries four bytes of session credit at a time.
+    let second = c.attach_resume().unwrap();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(second, &relay_with_stream_window(b"tok-2", 4, 8))
+        .unwrap();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(second, &resumed(a, 0, 0, 0)).unwrap();
+
+    let first = frames(&c.take_carrier_output(second));
+    assert_eq!(first.len(), 1, "credit, not the end: {first:?}");
+    assert_eq!(first[0].0, frame::DATA);
+    assert_eq!(first[0].3, b"0123");
+
+    // §9.3: the session window is what is left; when it arrives, the rest of the
+    // stream goes out and the `FIN` follows it.
+    c.on_carrier_bytes(second, &window(0, 4)).unwrap();
+    let rest = frames(&c.take_carrier_output(second));
+    assert_eq!(
+        rest.iter().map(|f| f.0).collect::<Vec<_>>(),
+        vec![frame::DATA, frame::FIN],
+        "the end follows the last byte: {rest:?}"
+    );
+    assert_eq!(rest[0].3, b"4567");
 }

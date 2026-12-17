@@ -124,7 +124,7 @@ impl Client {
         let Some(s) = self.session.stream_mut(id) else {
             return Err(self.session.ended_error(id));
         };
-        if s.fin_sent {
+        if s.origin_ended {
             return Err(Error::protocol("write after fin"));
         }
         let n = data.len().min(s.credit(window));
@@ -336,7 +336,7 @@ impl Client {
                 }
                 Some((chunk, charged))
             }) else {
-                return;
+                break;
             };
             if charged > 0 {
                 if let Some(c) = self.carriers.get_mut(&carrier) {
@@ -347,6 +347,57 @@ impl Client {
                 return;
             };
             frame::put_frame(out, frame::DATA, 0, id, &chunk);
+        }
+        self.flush_fin(id);
+    }
+
+    /// §6, §7.4: writes the `FIN` once nothing is left in front of it, and only
+    /// then. Two things follow from that order, and both are the point:
+    ///
+    /// - a stream whose bytes are still waiting for credit keeps owing the end
+    ///   instead of putting a `FIN` ahead of data it has not sent;
+    /// - a stream that decided to end and never got the frame out re-derives it
+    ///   here after a resume, from `origin_ended`, without anyone re-calling
+    ///   `fin` (translator#60).
+    fn flush_fin(&mut self, id: StreamId) {
+        let Some(carrier) = self.session.stream_carrier(id) else {
+            return;
+        };
+        let wanted = self
+            .session
+            .stream(id)
+            .is_some_and(|s| s.origin_ended && !s.fin_written && !s.has_pending());
+        if !wanted {
+            return;
+        }
+        if let Some(c) = self.carriers.get_mut(&carrier) {
+            if !c.fin_queued(id) {
+                c.queue_fin(id);
+            }
+        }
+    }
+
+    /// §7.2, translator#60: the host has now been handed the queued `FIN`s of one
+    /// carrier, which is as far as this side can carry the fact — WTP has no
+    /// acknowledgement for one. A stream that was waiting only for its `FIN` to
+    /// leave retires here, so an end that was decided but never written keeps its
+    /// slot, its state and its `RESUME` entry instead of quietly disappearing.
+    pub(crate) fn fins_written(&mut self, carrier: CarrierId) {
+        let Some(c) = self.carriers.get_mut(&carrier) else {
+            return;
+        };
+        let ids = c.fins_written();
+        for id in ids {
+            let done = match self.session.stream_mut(id) {
+                Some(s) => {
+                    s.fin_written = true;
+                    s.is_done()
+                }
+                None => false,
+            };
+            if done {
+                self.finish(id, None);
+            }
         }
     }
 
@@ -377,21 +428,24 @@ impl Client {
     /// either side, or a clean close — is refused here rather than answered with
     /// a `FIN` on an id the peer has retired (§4.4, §6).
     pub fn fin(&mut self, id: StreamId) -> Result<()> {
-        let Some(carrier) = self.session.stream_carrier(id) else {
+        if self.session.stream_carrier(id).is_none() {
             return Err(self.session.ended_error(id));
-        };
+        }
         let done = {
             let Some(s) = self.session.stream_mut(id) else {
                 return Err(self.session.ended_error(id));
             };
-            if s.fin_sent {
+            if s.origin_ended {
                 return Ok(());
             }
-            s.fin_sent = true;
+            // The end is a decision here and a frame later: `flush_fin` writes the
+            // `FIN` behind whatever this stream still owes, and until the host has
+            // been handed that frame the stream is one a resume may have to finish
+            // (translator#60).
+            s.origin_ended = true;
             s.is_done()
         };
         self.flush(id);
-        self.queue(carrier, frame::FIN, 0, id, &[]);
         if done {
             self.finish(id, None);
         }

@@ -1,5 +1,55 @@
 # Changelog
 
+## 1.11.1 — 2026-12-17
+
+Two defects on the resume path, both of them accounting: a window read as extra
+credit, and an end assumed written.
+
+**A resume no longer hands a stream a second window (translator#63).** §7.4's "a
+stream resumed onto a carrier starts with that carrier's `init_stream_window`" is
+the stream's **total** send window, not an allowance added to what either side
+already holds — the rule the draft owner ratified for `WAYF-163`. Both directions
+net out what is held now:
+
+- outbound, `Stream::rebind` (`src/session/stream.rs`) charges the bytes the
+  stream still owes against the window it is given, and answers `false` — the
+  stream's `RESET`/`INTERNAL` — when they do not fit;
+- inbound, the same call spends the bytes held unread against the window this
+  side advertises, so a relay that reads the fresh window as a second one is
+  refused with `FLOW_CONTROL_ERROR` rather than buffered.
+
+What released a byte changed with it. `trim_replay` used to infer "consumed" from
+the size of the window (`sent + remaining - initial`), which made every fresh
+window look like an acknowledgement of bytes the peer had never received; the
+ledger is now the explicit `consumed` offset, advanced only by a `WINDOW` grant or
+by the offset a `RESUMED` reports (§7.6). Measured with a 1,024-byte window: 20
+resumes retained 20,480 bytes and 200 retained 204,800 before this change — one
+stale window per resume — and both now retain 1,024.
+
+**A `FIN` that never went out is written after `RESUMED` (translator#60).** The
+client kept one bit for "the `FIN` was sent", set when the frame was *queued*; a
+carrier that died before the host drained it took the frame with it, and every
+later `RESUME` reported an end the relay never saw, so the origin never observed
+EOF. The state now records the two facts apart:
+
+- `origin_ended` — the application half-closed the stream, which survives a dead
+  carrier;
+- `fin_written` — the host was actually handed the frame (`Carrier::fins_written`,
+  tracked by the frame's offset in the carrier's output), which is the most WTP
+  can know, since nothing acknowledges a `FIN`.
+
+`RESUME` reports `fin_written`, never `origin_ended`. `RESUMED` is the authority
+on what arrived: its bit0 says the relay received this side's `FIN`, and a flag
+without it clears `fin_written` so `flush` re-derives the end behind the bytes the
+stream still owes. Its bit1 — the relay's own `FIN` — is what sets `fin_recv`;
+bit0 was being read there, so a relay that had merely received this side's end
+made the client answer EOF to reads it still owed. A stream now retires only once
+its `FIN` has been handed over, which is what keeps the end available to a resume
+at all. `Client::fin_owed` answers the state for a host that logs it.
+
+No wire change: the fields are the same and only their accounting moved, so no
+vector moved either.
+
 ## 1.11.0 — 2026-12-17
 
 A session can now be picked up where another host left it. Resumption inside one
