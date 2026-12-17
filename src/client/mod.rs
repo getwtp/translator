@@ -211,6 +211,23 @@ impl Client {
         }
     }
 
+    /// §7.4: a `WINDOW` for one stream, queued on the carrier that carries it
+    /// and recorded there, so a transport that dies before the host has the
+    /// frame gives the credit back instead of taking it.
+    pub(crate) fn queue_grant(&mut self, id: CarrierId, stream: u32, delta: u32) {
+        if let Some(c) = self.carriers.get_mut(&id) {
+            c.queue_window(stream, delta);
+        }
+    }
+
+    /// Whether a carrier still takes frames at all: §4.8/§8.6 make a closed one
+    /// write nothing, so credit handed to it would be spent on nothing.
+    pub(crate) fn carrier_takes_frames(&self, id: CarrierId) -> bool {
+        self.carriers
+            .get(&id)
+            .is_some_and(|c| c.life != crate::carrier::Life::Closed)
+    }
+
     /// How many carriers are still taking new work — open, not draining and not
     /// closed. §8.6 ends the session with the last one.
     pub(crate) fn open_carriers(&self) -> usize {

@@ -594,28 +594,54 @@ fn a_client_behind_at_the_seam_has_already_spent_the_window() {
     assert_eq!(got, before, "the buffer the client brought is byte-exact");
 }
 
-/// §7.4: a resumed stream starts on the fresh window and that window is the
-/// credit for the buffer it already holds. Reading those bytes must not return
-/// any of it again: a client that does hands the peer window beyond what it
-/// was given, and the next legitimate burst is no longer the bound.
+/// §7.4, posthouse#38: the bytes this client was holding when the carrier died
+/// are still retained by the relay, and it charges them to the window the stream
+/// resumes into. Reading them therefore owes the peer their credit back — once,
+/// and no more than the window they were charged to.
+///
+/// This test asserted the opposite until 2026-12-17 ("bytes buffered across the
+/// seam earn no grant"), written when a resumed stream was given a fresh window
+/// that was taken to be the credit for the buffer it already held. That reading
+/// is what posthouse#38 ended: retained bytes stay charged to the window, so a
+/// grant withheld for them is headroom the peer never gets back — a client
+/// behind at a full window resumes onto a window of zero and, having nothing
+/// left to read, never moves it again. The property that survives, and is
+/// checked here, is that the credit is issued once: the window restored, never a
+/// second one on top.
 #[test]
-fn bytes_buffered_before_the_seam_do_not_earn_a_second_grant() {
+fn bytes_buffered_before_the_seam_earn_their_credit_back_once_read() {
     let window = 262_144usize;
     let (mut c, a, second, _before) = behind_a_drop(window);
     c.take_carrier_output(second);
 
-    let mut buf = [0u8; 65_536];
-    let mut read = 0;
-    while read < window {
-        read += c.read(a, &mut buf).expect("buffered bytes are readable");
-    }
-    assert_eq!(read, window);
+    let mut buf = vec![0u8; window];
+    assert_eq!(
+        c.read(a, &mut buf).expect("buffered bytes are readable"),
+        window,
+        "the buffer the client brought is all there"
+    );
 
-    let sent = frames(&c.take_carrier_output(second));
-    assert!(
-        sent.iter()
-            .all(|(kind, _, stream, _)| *kind != frame::WINDOW || *stream != a),
-        "a byte buffered across the seam was granted twice: {sent:?}"
+    let granted: u32 = frames(&c.take_carrier_output(second))
+        .iter()
+        .filter(|(kind, _, stream, _)| *kind == frame::WINDOW && *stream == a)
+        .map(|(_, _, _, p)| u32::from_le_bytes(p[..4].try_into().expect("four bytes")))
+        .sum();
+    assert_eq!(
+        granted as usize, window,
+        "the buffer was charged to the window it resumed into, so reading it owes \
+         the peer exactly its credit back: granted {granted}"
+    );
+
+    // What came back is the window, not a second one behind it: one more
+    // window is accepted and the frame past it is still the peer's fault.
+    let (again, _) = peer_stream(a, window, 0x33, false);
+    c.on_carrier_bytes(second, &again)
+        .expect("one window of credit is what the grant restored");
+    let (over, _) = peer_stream(a, window, 0x44, false);
+    assert_eq!(
+        c.on_carrier_bytes(second, &over).unwrap_err().code,
+        code::FLOW_CONTROL_ERROR,
+        "a resumed stream holds one window, never two"
     );
 }
 

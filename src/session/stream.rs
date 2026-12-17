@@ -31,8 +31,14 @@ pub struct Stream {
     /// Bytes the application has consumed since the last grant.
     recv_consumed: u32,
     /// §7.4: bytes that arrived before a resume and were still unread when the
-    /// fresh window was adopted. That window is the credit for them, so reading
-    /// one back grants the peer nothing.
+    /// fresh window was adopted. They were charged to the session ledger of the
+    /// carrier they arrived on, which is where their credit goes back — the
+    /// carrier that resumes the stream has a fresh session window of its own, so
+    /// releasing them there would hand the peer credit it never spent on it.
+    ///
+    /// They are *not* free of the stream's accounting: the relay retains them
+    /// until a `WINDOW` releases them, so reading one back owes the peer the
+    /// credit like any other byte.
     covered: usize,
     /// §6: the application half-closed the stream. This is *the origin ended* —
     /// a fact about this side's own send direction, recorded when [`crate::Client::fin`]
@@ -249,6 +255,14 @@ impl Stream {
     ///
     /// Reading either fresh window in without netting what is held out of it is
     /// what let 200 resumes retain 200 windows, one stale window per resume.
+    ///
+    /// The credit this side owes the peer comes across too. `recv_consumed` is
+    /// what the application read whose `WINDOW` the carrier it was on never
+    /// carried (§7.4): those bytes were released here and nowhere else, so they
+    /// are subtracted from the fresh window like the bytes still held, and
+    /// [`Stream::take_grant`] issues them on the carrier that resumes the
+    /// stream. Zeroing them here is what left a resumed stream silent with a
+    /// window it could not spend.
     pub fn rebind(
         &mut self,
         carrier: CarrierId,
@@ -256,7 +270,8 @@ impl Stream {
         our_recv_window: u32,
         owed: u32,
     ) -> bool {
-        if owed > peer_init_window || self.rx.len() > our_recv_window as usize {
+        let held = self.rx.len() as u32;
+        if owed > peer_init_window || held.saturating_add(self.recv_consumed) > our_recv_window {
             return false;
         }
         self.carrier = carrier;
@@ -267,10 +282,30 @@ impl Stream {
         // retransmission adds are charged the same way, so they share one count.
         self.resent = self.pending.len() as u32;
 
-        self.recv_window = our_recv_window - self.rx.len() as u32;
-        self.recv_consumed = 0;
+        self.recv_window = our_recv_window - held - self.recv_consumed;
         self.covered = self.rx.len();
         true
+    }
+
+    /// §7.4: the credit this side owes the peer for bytes the application has
+    /// consumed, taken as a grant to be issued on the carrier that carries the
+    /// stream now — a resume re-issues what the lost carrier took with it. No
+    /// threshold: credit that survived a seam is owed whatever its size.
+    pub fn take_grant(&mut self) -> u32 {
+        let delta = self.recv_consumed;
+        if delta > 0 {
+            self.recv_consumed = 0;
+            self.recv_window = self.recv_window.saturating_add(delta);
+        }
+        delta
+    }
+
+    /// Puts a grant back when the carrier it was made for could not carry it:
+    /// the peer never saw the window move, so the credit is still owed and the
+    /// carrier that replaces this one issues it (§7.4).
+    pub fn un_grant(&mut self, delta: u32) {
+        self.recv_consumed = self.recv_consumed.saturating_add(delta);
+        self.recv_window = self.recv_window.saturating_sub(delta);
     }
 
     /// Takes at most `max` bytes off the front of the send queue. What leaves
@@ -368,8 +403,15 @@ impl Stream {
 
     /// Copies into `out`. `Ok((0, 0))` means end of stream; `would_block` means
     /// wait. The second count is how many of those bytes predate a resume and
-    /// are already covered by the fresh window: the caller must not return them
-    /// to the carrier's session ledger either (§7.4).
+    /// are already charged to the session ledger of a carrier this stream has
+    /// left: the caller must not return them to the *new* carrier's session
+    /// ledger, which never charged them (§7.4).
+    ///
+    /// Every one of them is credit owed to the peer on the stream's window,
+    /// covered or not. The relay retains a byte until a `WINDOW` releases it,
+    /// and a resume charges what it retains against the window it resumes into,
+    /// so a byte read across a seam that earns no grant is a byte of headroom
+    /// the peer never gets back.
     pub fn read_into(&mut self, out: &mut [u8]) -> Result<(usize, usize)> {
         let n = out.len().min(self.rx.len());
         if n == 0 {
@@ -384,7 +426,7 @@ impl Stream {
         self.rx.drain(..n);
         let covered = n.min(self.covered);
         self.covered -= covered;
-        self.recv_consumed += (n - covered) as u32;
+        self.recv_consumed += n as u32;
         Ok((n, covered))
     }
 

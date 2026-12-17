@@ -86,6 +86,13 @@ pub struct Carrier {
     /// which it ends, so the host handing the bytes over is what marks it
     /// *written*. A frame still here when the transport dies was never sent.
     fin_frames: Vec<(u32, usize)>,
+    /// §7.4: `WINDOW` grants queued here with the offset in `out` at which they
+    /// end, by the same rule and for the same reason: a grant the host has been
+    /// handed is as far as this side can carry it, and one still here when the
+    /// transport dies released bytes the peer never heard about. The stream it
+    /// was owed for takes that credit back and the carrier that resumes it
+    /// issues it again.
+    window_frames: Vec<(u32, u32, usize)>,
     /// Bytes of `out` this carrier has handed to the host, counted from its first
     /// byte, which keeps a `FIN`'s recorded offset valid across drains.
     delivered: usize,
@@ -111,6 +118,7 @@ impl Carrier {
             resume_sent: false,
             awaiting_resumed: false,
             fin_frames: Vec::new(),
+            window_frames: Vec::new(),
             delivered: 0,
         }
     }
@@ -148,17 +156,40 @@ impl Carrier {
         self.fin_frames.iter().any(|(id, _)| *id == stream)
     }
 
+    /// Queues a stream's `WINDOW` and records where it ends, so
+    /// [`Carrier::discard_out`] can answer which grants a dead transport took
+    /// with it. Queuing is not sending, exactly as it is not for a `FIN`.
+    pub fn queue_window(&mut self, stream: u32, delta: u32) {
+        if self.life == Life::Closed {
+            return;
+        }
+        frame::put_frame(
+            &mut self.out,
+            frame::WINDOW,
+            0,
+            stream,
+            &delta.to_le_bytes(),
+        );
+        self.window_frames
+            .push((stream, delta, self.delivered + self.out.len()));
+    }
+
     /// Hands everything queued to the host, in one piece.
     pub fn take_out(&mut self) -> Vec<u8> {
         let out = std::mem::take(&mut self.out);
         self.delivered += out.len();
+        self.window_frames
+            .retain(|(_, _, end)| *end > self.delivered);
         out
     }
 
     /// Records `bytes` taken off the front by a drain, so offsets recorded for
-    /// a `FIN` still say where in the stream of delivered bytes it ends.
+    /// a `FIN` or a `WINDOW` still say where in the stream of delivered bytes
+    /// they end.
     pub fn drained(&mut self, bytes: usize) {
         self.delivered += bytes;
+        self.window_frames
+            .retain(|(_, _, end)| *end > self.delivered);
     }
 
     /// The streams whose `FIN` is now in the bytes the host has been given.
@@ -177,10 +208,16 @@ impl Carrier {
     }
 
     /// §8.6: the host's transport is gone. Every frame it had not been handed
-    /// went with it, `FIN`s included, so nothing more is owed here.
-    pub fn discard_out(&mut self) {
+    /// went with it, `FIN`s and `WINDOW`s included, so nothing more is owed
+    /// here — and the grants it returns are credit its streams still owe the
+    /// peer, which the carrier that resumes them issues again (§7.4).
+    pub fn discard_out(&mut self) -> Vec<(u32, u32)> {
         self.out.clear();
         self.fin_frames.clear();
+        std::mem::take(&mut self.window_frames)
+            .into_iter()
+            .map(|(stream, delta, _)| (stream, delta))
+            .collect()
     }
 
     /// True while this carrier accepts new streams (§4.7, §8.6).
