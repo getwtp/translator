@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use crate::{Client, Config, ConnectOpts, Error, PeerError, Resolved};
+use crate::{CarrierId, Client, Config, ConnectOpts, Error, PeerError, Resolved};
 
 static CLIENTS: Mutex<BTreeMap<u32, Client>> = Mutex::new(BTreeMap::new());
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
@@ -183,6 +183,17 @@ pub unsafe extern "C" fn waf_client_new_flags(
     0
 }
 
+/// Carrier ids: `0` is a sentinel meaning the primary carrier, never an id of
+/// its own (§002). Ids start at `1`, and `1` is that same primary by its
+/// explicit id, so both spellings reach the same carrier.
+fn carrier_id(c: &Client, carrier: u32) -> CarrierId {
+    if carrier == 0 {
+        c.primary_carrier()
+    } else {
+        carrier
+    }
+}
+
 /// Attaches another carrier to the session, presenting the token the last
 /// `HELLO` response issued. Returns the carrier id, or a negative code. The host
 /// never supplies the token: the core built it from the session it already holds
@@ -210,15 +221,19 @@ pub extern "C" fn waf_attach(handle: u32, flags: u32) -> i32 {
 
 /// Bytes of frames waiting for one carrier, so a host can size the buffer it
 /// hands to [`waf_take_carrier_output`]. `waf_pending_output_len` is the primary
-/// carrier's.
+/// carrier's, and `carrier` 0 is the same carrier (§002). A carrier the session
+/// no longer holds has nothing queued, so this answers 0 rather than a code.
 #[no_mangle]
 pub extern "C" fn waf_carrier_pending_len(handle: u32, carrier: u32) -> i32 {
-    with(handle, |c| c.carrier_output_len(carrier) as i32).unwrap_or(INVALID)
+    with(handle, |c| {
+        c.carrier_output_len(carrier_id(c, carrier)) as i32
+    })
+    .unwrap_or(INVALID)
 }
 
 /// Copies one carrier's queued frames into `dst`, stopping at a frame boundary
 /// exactly like [`waf_take_output`]. A buffer too small for the next whole frame
-/// copies nothing and that frame stays queued.
+/// copies nothing and that frame stays queued. `carrier` 0 is the primary.
 ///
 /// # Safety
 /// `dst`/`cap` must describe a writable buffer.
@@ -230,13 +245,17 @@ pub unsafe extern "C" fn waf_take_carrier_output(
     cap: usize,
 ) -> i32 {
     let out = bytes_mut(dst, cap);
-    match with(handle, |c| c.drain_carrier_output(carrier, out)) {
+    match with(handle, |c| {
+        c.drain_carrier_output(carrier_id(c, carrier), out)
+    }) {
         None => INVALID,
         Some(n) => n as i32,
     }
 }
 
 /// Feeds bytes from one carrier's transport. Returns 0, or a negative WTP code.
+/// `carrier` 0 is the primary; an id the session never held is `-22`, because
+/// no carrier exists to have produced the bytes.
 ///
 /// # Safety
 /// `ptr`/`len` must describe a readable buffer.
@@ -248,7 +267,17 @@ pub unsafe extern "C" fn waf_on_carrier_bytes(
     len: usize,
 ) -> i32 {
     let input = bytes(ptr, len);
-    match with(handle, |c| c.on_carrier_bytes(carrier, input)) {
+    // An id this session never issued is a bad argument. A carrier the host
+    // retired still accepts what its transport had in flight — `feed` takes
+    // nothing for it, and a close that races a message must not turn a session
+    // that is otherwise healthy into an error.
+    match with(handle, |c| c.carrier(carrier_id(c, carrier)).is_ok()) {
+        Some(true) => {}
+        Some(false) | None => return INVALID,
+    }
+    match with(handle, |c| {
+        c.on_carrier_bytes(carrier_id(c, carrier), input)
+    }) {
         None => INVALID,
         Some(Err(e)) => map_err(e),
         Some(Ok(())) => 0,
@@ -256,25 +285,49 @@ pub unsafe extern "C" fn waf_on_carrier_bytes(
 }
 
 /// 1 once both `HELLO`s have been exchanged on this carrier.
+///
+/// Readiness is not liveness: a carrier the host retired, or one the session
+/// never held, answers 0 (§002). A host whose transport died asks this, gets 0,
+/// and knows the id is spent.
 #[no_mangle]
 pub extern "C" fn waf_carrier_ready(handle: u32, carrier: u32) -> i32 {
-    with(handle, |c| i32::from(c.carrier_ready(carrier))).unwrap_or(INVALID)
+    with(handle, |c| {
+        i32::from(c.carrier_ready(carrier_id(c, carrier)))
+    })
+    .unwrap_or(INVALID)
 }
 
 /// 1 while a recovery carrier is waiting for `RESUMED` (§7.1): the host must not
-/// open streams on it until this clears.
+/// open streams on it until this clears. A carrier the session no longer holds
+/// is waiting for nothing, so this answers 0.
 #[no_mangle]
 pub extern "C" fn waf_carrier_awaiting_resumed(handle: u32, carrier: u32) -> i32 {
-    with(handle, |c| i32::from(c.carrier_awaiting_resumed(carrier))).unwrap_or(INVALID)
+    with(handle, |c| {
+        let id = carrier_id(c, carrier);
+        i32::from(c.holds_carrier(id) && c.carrier_awaiting_resumed(id))
+    })
+    .unwrap_or(INVALID)
 }
 
 /// The host's transport for this carrier is gone. The session continues on its
 /// other carriers and ends when this was the last one.
+///
+/// `0` is the primary, so a host that never attached anything retires the one
+/// carrier it has with the call it already makes. An id the session does not
+/// hold — never attached, or already closed — is `-22`: a close that closed
+/// nothing must not report success (§002).
 #[no_mangle]
 pub extern "C" fn waf_close_carrier(handle: u32, carrier: u32) -> i32 {
-    match with(handle, |c| c.close_carrier(carrier)) {
+    match with(handle, |c| {
+        let id = carrier_id(c, carrier);
+        if !c.holds_carrier(id) {
+            return INVALID;
+        }
+        c.close_carrier(id);
+        0
+    }) {
         None => INVALID,
-        Some(()) => 0,
+        Some(n) => n,
     }
 }
 
@@ -313,6 +366,10 @@ pub unsafe extern "C" fn waf_on_bytes(handle: u32, ptr: *const u8, len: usize) -
 
 /// Opens a stream. Returns the stream id, or a negative code.
 ///
+/// This is [`waf_open_on`] with `carrier` 0, the primary: the same call in one
+/// argument less, so a host that never attaches anything keeps the spelling it
+/// has (§002, "`0` is the primary, in every carrier argument").
+///
 /// # Safety
 /// `host_ptr`/`host_len` must describe a UTF-8 buffer.
 #[no_mangle]
@@ -322,15 +379,7 @@ pub unsafe extern "C" fn waf_open(
     host_len: usize,
     port: u16,
 ) -> i32 {
-    let host = match std::str::from_utf8(bytes(host_ptr, host_len)) {
-        Ok(h) => h.to_string(),
-        Err(_) => return INVALID,
-    };
-    match with(handle, |c| c.open(&host, port, ConnectOpts::default())) {
-        None => INVALID,
-        Some(Err(e)) => map_err(e),
-        Some(Ok(id)) => id as i32,
-    }
+    waf_open_on(handle, 0, host_ptr, host_len, port)
 }
 
 /// Opens a stream with the scheduling metadata draft 01 §9 defines: `weight` is
@@ -364,6 +413,52 @@ pub unsafe extern "C" fn waf_open_ex(
         None => INVALID,
         Some(Err(e)) => map_err(e),
         Some(Ok(id)) => id as i32,
+    }
+}
+
+/// Opens a stream on a named carrier. `carrier` 0 is the primary, so
+/// `waf_open_on(handle, 0, ...)` is [`waf_open`]; an id `waf_attach` returned
+/// puts the `CONNECT` on that carrier and pins the stream to it for life
+/// (§8.3).
+///
+/// A separate export rather than a fifth parameter on [`waf_open`]: the ABI is
+/// a contract, `c/waf.h` and every host built against it call the four-argument
+/// form, and C has no default arguments that would let another appear behind
+/// it. [`waf_open_ex`] is the same precedent.
+///
+/// An id the session does not hold — never attached, or closed with
+/// [`waf_close_carrier`] — is a bad argument: this answers `-22` and queues
+/// nothing, so a carrier that is gone is a code rather than a stream id whose
+/// `CONNECT` goes into a buffer nobody reads. A carrier that is draining after
+/// `GOAWAY` answers `-BLOCKED_BY_POLICY`, and one still waiting for `RESUMED`
+/// answers the `PROTOCOL_VIOLATION` the relay would have answered (§002).
+///
+/// # Safety
+/// `host_ptr`/`host_len` must describe a UTF-8 buffer.
+#[no_mangle]
+pub unsafe extern "C" fn waf_open_on(
+    handle: u32,
+    carrier: u32,
+    host_ptr: *const u8,
+    host_len: usize,
+    port: u16,
+) -> i32 {
+    let host = match std::str::from_utf8(bytes(host_ptr, host_len)) {
+        Ok(h) => h.to_string(),
+        Err(_) => return INVALID,
+    };
+    match with(handle, |c| {
+        let id = carrier_id(c, carrier);
+        if !c.holds_carrier(id) {
+            return INVALID;
+        }
+        match c.open_on(id, &host, port, ConnectOpts::default()) {
+            Ok(stream) => stream as i32,
+            Err(e) => map_err(e),
+        }
+    }) {
+        None => INVALID,
+        Some(n) => n,
     }
 }
 
@@ -1614,6 +1709,250 @@ mod tests {
 
         assert_eq!(waf_close_carrier(handle, capacity as u32), 0);
         assert_eq!(waf_carrier_pending_len(handle, capacity as u32), 0);
+        waf_client_free(handle);
+    }
+
+    /// A version-2 session, its `HELLO` answered, with one capacity carrier
+    /// attached and settled: `(handle, carrier)`. The primary is carrier 1 and
+    /// `0` is the sentinel that means it.
+    fn client_with_second_carrier() -> (u32, u32) {
+        let handle = fresh_client_flags(FLAG_RESUME);
+        feed(handle, &hello_v2_resume(b"tok-1"));
+        output(handle);
+        let second = waf_attach(handle, 0);
+        assert!(second > 0, "a carrier id, not a code: {second}");
+        assert_eq!(
+            out_frames(&carrier_output(handle, second as u32)).len(),
+            1,
+            "the attached carrier offers its HELLO"
+        );
+        let hello = hello_v2_resume(b"tok-2");
+        assert_eq!(
+            unsafe { waf_on_carrier_bytes(handle, second as u32, hello.as_ptr(), hello.len()) },
+            0
+        );
+        assert_eq!(waf_carrier_ready(handle, second as u32), 1);
+        assert_eq!(carrier_output(handle, second as u32), Vec::<u8>::new());
+        (handle, second as u32)
+    }
+
+    /// §002: `waf_close_carrier(handle, 0)` retires the primary. The test that
+    /// matters is the one after the loss: the open that used to allocate an id
+    /// and queue `CONNECT` into a dead buffer is refused, and the stream that
+    /// comes next goes out on the carrier that survived.
+    #[test]
+    fn closing_carrier_zero_retires_the_primary_and_silences_its_wire() {
+        let (handle, second) = client_with_second_carrier();
+        assert_eq!(
+            waf_carrier_ready(handle, 0),
+            1,
+            "0 is the primary, not an id"
+        );
+        assert_eq!(
+            waf_carrier_ready(handle, 1),
+            1,
+            "and 1 is that same carrier"
+        );
+
+        assert_eq!(waf_close_carrier(handle, 0), 0);
+        assert_eq!(
+            waf_carrier_ready(handle, 0),
+            0,
+            "a carrier whose transport the host retired is not ready"
+        );
+        assert_eq!(waf_carrier_ready(handle, 1), 0);
+        assert_eq!(
+            waf_close_carrier(handle, 0),
+            INVALID,
+            "a close that closes nothing must not report success"
+        );
+
+        // The open the old primary would have swallowed: a code, and no stream.
+        assert_eq!(
+            unsafe { waf_open_on(handle, 0, b"example.com".as_ptr(), 11, 443) },
+            INVALID,
+            "carrier 0 is the retired primary: -22, never a stream id"
+        );
+        assert_eq!(
+            unsafe { waf_open(handle, b"example.com".as_ptr(), 11, 443) },
+            INVALID,
+            "waf_open is waf_open_on(handle, 0, ...)"
+        );
+        assert_eq!(
+            waf_pending_output_len(handle),
+            0,
+            "nothing went out on the old primary's wire"
+        );
+        assert_eq!(
+            waf_closed_pending(handle),
+            0,
+            "and no stream was allocated to be closed"
+        );
+
+        // The session is healthy: the next stream opens on the survivor.
+        let id = unsafe { waf_open_on(handle, second, b"example.com".as_ptr(), 11, 443) };
+        assert!(id > 0, "stream id, got {id}");
+        let sent = out_frames(&carrier_output(handle, second));
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].0, sent[0].2), (frame::CONNECT, id as u32));
+        assert_eq!(
+            waf_pending_output_len(handle),
+            0,
+            "and the retired primary's wire is still quiet"
+        );
+        waf_client_free(handle);
+    }
+
+    /// §002: an id the session does not hold is a bad argument — `-22` and no
+    /// frame anywhere. The replaced behaviour was an id, a `CONNECT` in a dead
+    /// carrier's buffer, and a read that timed out on a healthy session.
+    #[test]
+    fn an_unknown_carrier_is_a_code_and_puts_no_frame_anywhere() {
+        let (handle, second) = client_with_second_carrier();
+
+        assert_eq!(
+            unsafe { waf_open_on(handle, 9, b"example.com".as_ptr(), 11, 443) },
+            INVALID,
+            "a code, not a stream id"
+        );
+        assert_eq!(
+            waf_pending_output_len(handle),
+            0,
+            "the primary wrote nothing"
+        );
+        assert_eq!(
+            waf_carrier_pending_len(handle, second),
+            0,
+            "and neither did the carrier that is alive"
+        );
+        assert_eq!(
+            waf_carrier_pending_len(handle, 9),
+            0,
+            "nothing queued there"
+        );
+        assert_eq!(waf_closed_pending(handle), 0, "no stream to report closed");
+
+        // The other calls that name a carrier follow the same rule, and the
+        // readiness query answers 0 rather than a code.
+        assert_eq!(waf_close_carrier(handle, 9), INVALID);
+        assert_eq!(
+            unsafe { waf_on_carrier_bytes(handle, 9, b"x".as_ptr(), 1) },
+            INVALID
+        );
+        assert_eq!(waf_carrier_ready(handle, 9), 0);
+        assert_eq!(waf_carrier_awaiting_resumed(handle, 9), 0);
+
+        // The refusal spent nothing: a stream still opens on a real carrier.
+        let id = unsafe { waf_open_on(handle, second, b"example.com".as_ptr(), 11, 443) };
+        assert!(id > 0, "stream id, got {id}");
+        waf_client_free(handle);
+    }
+
+    /// §8.3: a stream lives and dies on the carrier its `CONNECT` went out on.
+    /// Asserted at the byte level, in both directions.
+    #[test]
+    fn a_named_carrier_carries_the_connect_and_the_primary_wire_stays_empty() {
+        let (handle, second) = client_with_second_carrier();
+        output(handle);
+
+        let id = unsafe { waf_open_on(handle, second, b"example.com".as_ptr(), 11, 443) };
+        assert!(id > 0, "stream id, got {id}");
+        let sent = out_frames(&carrier_output(handle, second));
+        assert_eq!(sent.len(), 1, "exactly one frame, on the named carrier");
+        assert_eq!(sent[0].0, frame::CONNECT);
+        assert_eq!(sent[0].2, id as u32);
+        let req = crate::wire::connect::parse(&sent[0].3).unwrap();
+        assert_eq!((req.host.as_str(), req.port), ("example.com", 443));
+        assert_eq!(
+            waf_pending_output_len(handle),
+            0,
+            "the primary's wire was not touched"
+        );
+
+        // The stream is pinned: its DATA follows the same carrier.
+        assert_eq!(
+            unsafe { waf_write(handle, id as u32, b"GET /".as_ptr(), 5) },
+            5
+        );
+        assert_eq!(waf_pending_output_len(handle), 0);
+        let sent = out_frames(&carrier_output(handle, second));
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].0, sent[0].2), (frame::DATA, id as u32));
+        assert_eq!(sent[0].3, b"GET /");
+
+        // `1` is the primary by its explicit id, so this is carrier 0 again.
+        let on_primary = unsafe { waf_open_on(handle, 1, b"example.com".as_ptr(), 11, 443) };
+        assert!(on_primary > 0);
+        let sent = out_frames(&output(handle));
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].0, sent[0].2), (frame::CONNECT, on_primary as u32));
+        waf_client_free(handle);
+    }
+
+    /// §002: readiness is not liveness. A closed carrier keeps its `hello_recv`,
+    /// so the answer has to come from its lifetime too.
+    #[test]
+    fn a_closed_carrier_is_not_ready_while_an_open_one_is() {
+        let (handle, second) = client_with_second_carrier();
+        assert_eq!(waf_carrier_ready(handle, second), 1);
+        assert_eq!(waf_close_carrier(handle, second), 0);
+        assert_eq!(
+            waf_carrier_ready(handle, second),
+            0,
+            "a dead transport must not look open"
+        );
+        assert_eq!(
+            waf_carrier_ready(handle, 1),
+            1,
+            "the carrier the session still holds is unchanged"
+        );
+        assert_eq!(
+            unsafe { waf_open_on(handle, second, b"example.com".as_ptr(), 11, 443) },
+            INVALID,
+            "and the retired id is spent"
+        );
+        waf_client_free(handle);
+    }
+
+    /// §002: a recovery carrier refuses a `CONNECT` until `RESUMED` clears, with
+    /// the code the relay would have answered, and a carrier the host then
+    /// retires is waiting for nothing.
+    #[test]
+    fn a_recovery_carrier_waiting_for_resumed_refuses_an_open() {
+        let handle = fresh_client_flags(FLAG_RESUME);
+        feed(handle, &hello_v2_resume(b"tok-1"));
+        output(handle);
+        let recovery = waf_attach(handle, ATTACH_RESUME);
+        assert!(recovery > 0, "a carrier id, not a code: {recovery}");
+        let _ = carrier_output(handle, recovery as u32);
+
+        let hello = hello_v2_resume(b"tok-2");
+        assert_eq!(
+            unsafe { waf_on_carrier_bytes(handle, recovery as u32, hello.as_ptr(), hello.len()) },
+            0
+        );
+        assert_eq!(waf_carrier_awaiting_resumed(handle, recovery as u32), 1);
+        let sent = out_frames(&carrier_output(handle, recovery as u32));
+        assert_eq!(sent.len(), 1, "RESUME is the first frame, and the only one");
+        assert_eq!(sent[0].0, frame::RESUME);
+
+        assert_eq!(
+            unsafe { waf_open_on(handle, recovery as u32, b"example.com".as_ptr(), 11, 443) },
+            -(code::PROTOCOL_VIOLATION as i32),
+            "§7.4: a CONNECT before RESUMED is the relay's violation, refused locally"
+        );
+        assert_eq!(
+            waf_carrier_pending_len(handle, recovery as u32),
+            0,
+            "and nothing was queued for it"
+        );
+
+        assert_eq!(waf_close_carrier(handle, recovery as u32), 0);
+        assert_eq!(
+            waf_carrier_awaiting_resumed(handle, recovery as u32),
+            0,
+            "a carrier the host retired is waiting for nothing"
+        );
         waf_client_free(handle);
     }
 }
