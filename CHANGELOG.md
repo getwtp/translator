@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.9.0 — 2026-12-16
+
+Carrier `3` and its datagram channel become two claims instead of one. No
+frame, field or capability value changes and the export count stays at 29: the
+ABI gains a bit of meaning, not a function. A host that sets nothing new sends
+the bytes it sent on 1.8.0, so the split is compatible in both directions
+(#40, #41).
 
 ### Added
 
@@ -19,10 +25,11 @@
   refuses `waf_send_datagram` with `BLOCKED_BY_POLICY` rather than dropping the
   datagram, and refuses an inbound `DATAGRAM` per §5.3 exactly as a v1 client
   does.
-
-Nothing existing changes: `0x1` keeps its exact meaning (carrier `3` and `4`
-plus `datagram-reliability`, `max_datagram` 1200) and `0` keeps the pinned
-`caps-v1-downgrade` bytes. No wire format, capability id, or frame changes.
+- **Compatibility, in both directions.** `0x1` keeps its exact meaning (carrier
+  `3` and `4`, `datagram-reliability`, `max_datagram` 1200) and `0` keeps the
+  pinned `caps-v1-downgrade` bytes, so nothing a 1.8.0 host sends or reads
+  changes. A `0x2` host against a 1.8.0 relay is a bit that relay reserves and
+  drops: no WebTransport there, never a violation.
 
 ## 1.8.0 — 2026-12-16
 
