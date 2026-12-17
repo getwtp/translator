@@ -7,7 +7,7 @@ it. Before this, a client that was behind at a full window resumed onto a zero
 window and never moved it again, which a user saw as a hang.
 
 **A grant is credit the stream owes, not a frame emitted at read time
-(translator#65).** `RESUMED` gives a stream a window that is its **total**, with
+(translator#66).** `RESUMED` gives a stream a window that is its **total**, with
 the bytes the relay still retains charged against it (§7.4, and the relay's half
 in getwtp/posthouse#38: `init_stream_window − retained`). Only a `WINDOW`
 releases a retained byte. The client emitted its grant onto whatever carrier
@@ -45,6 +45,10 @@ change — neither is correct alone.** A client on 1.11.2 against a relay up to
 0.1.4 overruns the client's window by the bytes still unread at the seam and is
 refused `FLOW_CONTROL_ERROR`; a relay on 0.1.5 against a client up to 1.11.1
 deadlocks a client that is behind at the seam.
+
+Known issue, not fixed in this release: `on_datagram` has no carrier-binding
+check, so a misbound datagram is delivered where draft 02 §8.3 requires a
+refusal (translator#65, open and reproducible at this tag).
 
 ## 1.11.1 — 2026-12-17
 
