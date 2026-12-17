@@ -37,7 +37,9 @@ pub fn parse_resolved(payload: &[u8]) -> Result<Resolved> {
         .ok_or_else(|| Error::protocol("short resolved"))? as usize;
     o += 1;
 
-    let mut addrs = Vec::with_capacity(count);
+    // One entry is at least five bytes before its address, so the payload is the
+    // bound on how many this frame can name.
+    let mut addrs = Vec::with_capacity(count.min(payload.len() / 5));
     for _ in 0..count {
         let family = *payload
             .get(o)
@@ -45,11 +47,9 @@ pub fn parse_resolved(payload: &[u8]) -> Result<Resolved> {
         o += 1;
         let _ttl = frame::get_u32(payload, &mut o)?;
         let len = if family == 6 { 16 } else { 4 };
-        if o + len > payload.len() {
-            return Err(Error::protocol("short address"));
-        }
-        addrs.push((family, payload[o..o + len].to_vec()));
-        o += len;
+        let addr =
+            frame::take(payload, &mut o, len).ok_or_else(|| Error::protocol("short address"))?;
+        addrs.push((family, addr.to_vec()));
     }
 
     Ok(Resolved { id, status, addrs })
@@ -66,9 +66,8 @@ pub fn parse_reason(payload: &[u8], at: usize) -> &[u8] {
     let Some(&len) = payload.get(at) else {
         return &[];
     };
-    let start = (at + 1).min(payload.len());
-    let end = (start + len as usize).min(payload.len());
-    &payload[start..end]
+    let rest = payload.get(at + 1..).unwrap_or(&[]);
+    &rest[..(len as usize).min(rest.len())]
 }
 
 /// `RESET` payload: code plus an empty reason string.

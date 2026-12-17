@@ -71,6 +71,41 @@ pub fn get_varint(buf: &[u8]) -> Result<(u32, usize), Error> {
     Err(Error::protocol("truncated varint"))
 }
 
+/// Whether `len` bytes at `offset` are inside `buf`.
+///
+/// The offset is checked first and the length is compared against what is
+/// left, so the sum is never computed before it is known to fit. On a 32-bit
+/// target `offset + len` wraps for a length the peer chose, and a wrapped sum
+/// passes a bound check that it should fail.
+///
+/// Every "take N bytes at `offset`" in this crate goes through this or [`take`].
+/// The checks it replaced were load-bearing in the order they stood: removing
+/// one, or moving a line across it, re-opens a wrap that no 64-bit test can see.
+pub fn fits(buf: &[u8], offset: usize, len: usize) -> bool {
+    offset <= buf.len() && len <= buf.len() - offset
+}
+
+/// `len` bytes at `offset`, advancing `offset` past them, or `None` when the
+/// buffer cannot hold that many.
+pub fn take<'a>(buf: &'a [u8], offset: &mut usize, len: usize) -> Option<&'a [u8]> {
+    if !fits(buf, *offset, len) {
+        return None;
+    }
+    let start = *offset;
+    *offset = start + len;
+    Some(&buf[start..*offset])
+}
+
+/// The varint at `offset`, advancing `offset` past it.
+pub fn get_varint_at(buf: &[u8], offset: &mut usize) -> Result<u32, Error> {
+    let rest = buf
+        .get(*offset..)
+        .ok_or_else(|| Error::protocol("truncated varint"))?;
+    let (value, used) = get_varint(rest)?;
+    *offset += used;
+    Ok(value)
+}
+
 pub fn put_frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
     out.push(kind);
     out.push(flags);
@@ -86,25 +121,25 @@ pub fn parse_frame(buf: &[u8], max_frame: usize) -> Result<Option<(Frame<'_>, us
     }
     let kind = buf[0];
     let flags = buf[1];
-    let (stream, used) = get_varint(&buf[2..])?;
-    let mut offset = 2 + used;
-    let (len, used) = get_varint(&buf[offset..])?;
-    offset += used;
-    let len = len as usize;
+    let mut offset = 2;
+    let stream = get_varint_at(buf, &mut offset)?;
+    let len = get_varint_at(buf, &mut offset)? as usize;
+    // The limit is checked before the take: past `max_frame` is a frame error,
+    // while a take that does not fit is a frame that has not arrived yet.
     if len > max_frame {
         return Err(Error::new(crate::code::FRAME_TOO_LARGE, "frame too large"));
     }
-    if buf.len() < offset + len {
+    let Some(payload) = take(buf, &mut offset, len) else {
         return Ok(None);
-    }
+    };
     Ok(Some((
         Frame {
             kind,
             flags,
             stream,
-            payload: &buf[offset..offset + len],
+            payload,
         },
-        offset + len,
+        offset,
     )))
 }
 
@@ -119,19 +154,15 @@ pub fn put_string(out: &mut Vec<u8>, s: &str) -> Result<(), Error> {
 }
 
 pub fn get_string(buf: &[u8], offset: &mut usize) -> Result<String, Error> {
-    if *offset >= buf.len() {
+    let Some(&len) = buf.get(*offset) else {
         return Err(Error::protocol("truncated string"));
-    }
-    let len = buf[*offset] as usize;
+    };
     *offset += 1;
-    if *offset + len > buf.len() {
-        return Err(Error::protocol("truncated string"));
-    }
-    let s = std::str::from_utf8(&buf[*offset..*offset + len])
-        .map_err(|_| Error::protocol("invalid utf-8"))?
-        .to_string();
-    *offset += len;
-    Ok(s)
+    let bytes =
+        take(buf, offset, len as usize).ok_or_else(|| Error::protocol("truncated string"))?;
+    std::str::from_utf8(bytes)
+        .map_err(|_| Error::protocol("invalid utf-8"))
+        .map(str::to_string)
 }
 
 pub fn put_u16(out: &mut Vec<u8>, v: u16) {
@@ -142,24 +173,11 @@ pub fn put_u32(out: &mut Vec<u8>, v: u32) {
 }
 
 pub fn get_u16(buf: &[u8], offset: &mut usize) -> Result<u16, Error> {
-    if *offset + 2 > buf.len() {
-        return Err(Error::protocol("truncated u16"));
-    }
-    let v = u16::from_le_bytes([buf[*offset], buf[*offset + 1]]);
-    *offset += 2;
-    Ok(v)
+    let bytes = take(buf, offset, 2).ok_or_else(|| Error::protocol("truncated u16"))?;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
 pub fn get_u32(buf: &[u8], offset: &mut usize) -> Result<u32, Error> {
-    if *offset + 4 > buf.len() {
-        return Err(Error::protocol("truncated u32"));
-    }
-    let v = u32::from_le_bytes([
-        buf[*offset],
-        buf[*offset + 1],
-        buf[*offset + 2],
-        buf[*offset + 3],
-    ]);
-    *offset += 4;
-    Ok(v)
+    let bytes = take(buf, offset, 4).ok_or_else(|| Error::protocol("truncated u32"))?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }

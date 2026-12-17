@@ -92,6 +92,7 @@ impl Client {
         let duplicate = resume::duplicate_stream(&entries);
         let asked: Vec<StreamId> = self.session.streams.keys().copied().collect();
         let mut left: Vec<CarrierId> = Vec::new();
+        // `entries` is the decoded answer, already bounded by its payload.
         let mut answered: Vec<StreamId> = Vec::with_capacity(entries.len());
 
         for entry in &entries {

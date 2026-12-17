@@ -42,16 +42,15 @@ pub fn encode(entries: &[StreamState]) -> Result<Vec<u8>> {
 
 pub fn decode(payload: &[u8]) -> Result<Vec<StreamState>> {
     let mut o = 0usize;
-    let (count, used) = frame::get_varint(payload)?;
-    o += used;
-    let mut out = Vec::with_capacity(count as usize);
+    let count = frame::get_varint_at(payload, &mut o)?;
+    // Each entry is at least six bytes, so a count past what the payload can
+    // hold is not a table this frame carries: reserve for the bytes that
+    // arrived, never for the count the peer named.
+    let mut out = Vec::with_capacity((count as usize).min(payload.len()));
     for _ in 0..count {
-        let (stream, used) = frame::get_varint(&payload[o..])?;
-        o += used;
-        let (recv_offset, used) = frame::get_varint(&payload[o..])?;
-        o += used;
-        let (sent_offset, used) = frame::get_varint(&payload[o..])?;
-        o += used;
+        let stream = frame::get_varint_at(payload, &mut o)?;
+        let recv_offset = frame::get_varint_at(payload, &mut o)?;
+        let sent_offset = frame::get_varint_at(payload, &mut o)?;
         let flags = *payload
             .get(o)
             .ok_or_else(|| Error::protocol("short resume entry"))?;
@@ -83,6 +82,7 @@ pub fn impossible_offset(entry: &StreamState, own_sent: u32) -> bool {
 /// §7.4: a stream named twice in one frame is a stream fault on that stream.
 /// Returns the first repeated id.
 pub fn duplicate_stream(entries: &[StreamState]) -> Option<u32> {
+    // `entries` is already bounded by what arrived, so its length is the bound.
     let mut seen = Vec::with_capacity(entries.len());
     for e in entries {
         if seen.contains(&e.stream) {

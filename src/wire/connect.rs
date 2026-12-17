@@ -76,7 +76,7 @@ impl Connect {
     pub fn tag(&self) -> Option<&str> {
         let value = self.option(TAG)?;
         let len = *value.first()? as usize;
-        std::str::from_utf8(value.get(1..1 + len)?).ok()
+        std::str::from_utf8(value.get(1..)?.get(..len)?).ok()
     }
 }
 
@@ -104,13 +104,10 @@ pub fn parse(payload: &[u8]) -> Result<Connect> {
     let port = frame::get_u16(payload, &mut o)?;
     let host = frame::get_string(payload, &mut o)?;
 
-    let (opts_len, used) = frame::get_varint(&payload[o..])?;
-    o += used;
-    let end = o + opts_len as usize;
-    if end > payload.len() {
-        return Err(Error::protocol("short connect options"));
-    }
-    if end != payload.len() {
+    let opts_len = frame::get_varint_at(payload, &mut o)?;
+    let opts_bytes = frame::take(payload, &mut o, opts_len as usize)
+        .ok_or_else(|| Error::protocol("short connect options"))?;
+    if o != payload.len() {
         return Err(Error::protocol("trailing bytes after connect options"));
     }
 
@@ -118,7 +115,7 @@ pub fn parse(payload: &[u8]) -> Result<Connect> {
         proto,
         port,
         host,
-        opts: parse_options(&payload[o..end])?,
+        opts: parse_options(opts_bytes)?,
     })
 }
 
@@ -166,17 +163,14 @@ fn parse_options(buf: &[u8]) -> Result<Vec<(u8, Vec<u8>)>> {
             .get(o + 1)
             .ok_or_else(|| Error::protocol("short connect option"))? as usize;
         o += 2;
-        let end = o + len;
-        if end > buf.len() {
-            return Err(Error::protocol("short connect option value"));
-        }
+        let value = frame::take(buf, &mut o, len)
+            .ok_or_else(|| Error::protocol("short connect option value"))?;
         // §6.2: a width that is neither 4 nor 16 is a malformed CONNECT, not an
         // address to resolve the host for instead.
         if kind == IP && len != 4 && len != 16 {
             return Err(Error::protocol("connect ip must be 4 or 16 bytes"));
         }
-        out.push((kind, buf[o..end].to_vec()));
-        o = end;
+        out.push((kind, value.to_vec()));
     }
     Ok(out)
 }
