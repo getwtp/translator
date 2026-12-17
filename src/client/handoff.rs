@@ -70,15 +70,25 @@ impl Client {
         if !self.cfg.resume {
             return Err(Error::new(code::BLOCKED_BY_POLICY, "resume not enabled"));
         }
-        if self.session.version() != Some(crate::wire::VERSION_V2) {
-            // §2.3: resumption is a version-2 session's, and a v1 connection has
-            // no second carrier for a `RESUME` to travel on. The same code the
-            // attach uses for a client that never offered it: either way this
-            // client is one that will never send the frame.
-            return Err(Error::new(
-                code::BLOCKED_BY_POLICY,
-                "resume is a version-2 session",
-            ));
+        match self.session.version() {
+            Some(crate::wire::VERSION_V2) | None => {}
+            Some(_) => {
+                // §2.3: resumption is a version-2 session's, and a v1 connection
+                // has no second carrier for a `RESUME` to travel on. The same
+                // code the attach uses for a client that never offered it:
+                // either way this client is one that will never send the frame.
+                //
+                // `None` is allowed because a session that has not settled yet is
+                // one whose relay `HELLO` is still in flight — the only window a
+                // host has to adopt on the carrier it created the client with
+                // ([`crate::abi::FLAG_PRIMARY_RESUME`]). If that answer turns out
+                // to be version 1, `start_resume` ends the adopted stream with
+                // `INVALID_STREAM` and the host hears it by name.
+                return Err(Error::new(
+                    code::BLOCKED_BY_POLICY,
+                    "resume is a version-2 session",
+                ));
+            }
         }
         if id == 0 || id > MAX_STREAM_ID {
             return Err(Error::new(0, "stream id out of range"));

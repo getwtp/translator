@@ -113,6 +113,18 @@ pub const FLAG_DATAGRAMS: u32 = 0x1;
 /// capacity attach; this bit only says the host can do the former at all.
 pub const FLAG_RESUME: u32 = 0x4;
 
+/// A `waf_client_new_flags` bit: the **primary** carrier is the recovery one.
+/// It offers `session-resume` and `stream-resume` like [] — the
+/// bit implies it — and sends `RESUME` as the first frame after the relay's
+/// `HELLO` on the connection this client was created with.
+///
+/// This is the shape a host that is *picking a session up* has: it was handed a
+/// token and an id, it holds one transport, and §7.1 asks nothing of a recovery
+/// carrier beyond its `RESUME` coming first. A client that opens a second
+/// carrier instead gets the same behaviour from [], and a client
+/// with neither bit sends the `HELLO` it has always sent.
+pub const FLAG_PRIMARY_RESUME: u32 = 0x8;
+
 /// A `waf_attach` bit: this carrier is a **recovery**. Its `HELLO` presents the
 /// token exactly like a capacity attach, and once the relay's `HELLO` confirms
 /// `stream-resume` it sends `RESUME` as its first frame (§7.1), fencing the
@@ -175,7 +187,8 @@ pub unsafe extern "C" fn waf_client_new_flags(
         max_datagram: crate::wire::MAX_DATAGRAM_V2,
         datagrams: flags & FLAG_DATAGRAMS != 0,
         webtransport: flags & FLAG_WEBTRANSPORT != 0,
-        resume: flags & FLAG_RESUME != 0,
+        resume: flags & (FLAG_RESUME | FLAG_PRIMARY_RESUME) != 0,
+        primary_resume: flags & FLAG_PRIMARY_RESUME != 0,
     };
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut clients) = CLIENTS.lock() {
@@ -2397,6 +2410,103 @@ mod tests {
         assert_eq!(
             unsafe { waf_stream_offsets(handle, 7, buf.as_mut_ptr()) },
             MISSING
+        );
+        waf_client_free(handle);
+    }
+
+    /// §7.1: the *first* carrier can be the recovery one. That is the shape a
+    /// host picking a session up has — one transport, a token, and a stream it
+    /// never opened — and the `RESUME` it sends must be the first frame after
+    /// the relay's `HELLO`, so the adopt happens before that `HELLO` arrives.
+    #[test]
+    fn a_primary_carrier_can_be_the_recovery_one_and_names_the_adopted_stream() {
+        use crate::wire::resume::StreamState;
+        let handle = unsafe {
+            waf_client_new_flags(
+                256,
+                262_144,
+                8_388_608,
+                65_536,
+                b"tok-handed-over".as_ptr(),
+                b"tok-handed-over".len(),
+                FLAG_RESUME | FLAG_PRIMARY_RESUME,
+            )
+        };
+        assert_ne!(handle, 0);
+        // The offer carries both capabilities even though the carrier it rides
+        // is the one the session starts on.
+        let hello = out_frames(&output(handle));
+        assert_eq!(hello.len(), 1);
+        assert_eq!(hello[0].0, frame::HELLO);
+        let offer = crate::wire::hello::decode(&hello[0].3, crate::wire::caps::Encoding::V1)
+            .expect("the offer");
+        assert!(offer
+            .caps
+            .iter()
+            .any(|c| c.id == crate::wire::caps::SESSION_RESUME));
+
+        assert_eq!(
+            waf_resume_adopt(handle, 0, 7, 1_000, 22, 0),
+            0,
+            "the primary, by the `0` sentinel, before its `HELLO` settles anything"
+        );
+
+        // The relay answers with a token rotation and both capabilities: the
+        // adoption is what the `RESUME` now names.
+        feed(handle, &hello_v2_resume(b"tok-rotated"));
+        let sent = out_frames(&output(handle));
+        assert_eq!(sent.len(), 1, "`RESUME` and nothing else");
+        assert_eq!(sent[0].0, frame::RESUME);
+        let asked = resume_entries(&sent[0].3);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].stream, 7);
+        assert_eq!(asked[0].recv_offset, 1_000);
+        assert_eq!(asked[0].sent_offset, 22);
+        assert_eq!(waf_carrier_awaiting_resumed(handle, 0), 1);
+
+        feed(
+            handle,
+            &resumed_frame(&[StreamState {
+                stream: 7,
+                recv_offset: 22,
+                sent_offset: 1_000,
+                flags: 0,
+                code: 0,
+            }]),
+        );
+        assert_eq!(waf_carrier_awaiting_resumed(handle, 0), 0);
+        feed(handle, &data(7, b"tail"));
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            unsafe { waf_read(handle, 7, buf.as_mut_ptr(), buf.len()) },
+            4
+        );
+        assert_eq!(&buf[..4], b"tail");
+        assert_eq!(offsets_of(handle, 7), (22, 1_004));
+        waf_client_free(handle);
+    }
+
+    /// A session that settled on version 1 never sends `RESUME`, so a stream
+    /// adopted before the answer is ended by name rather than left waiting.
+    #[test]
+    fn an_adopted_stream_on_a_v1_answer_ends_with_a_code() {
+        let handle = unsafe {
+            waf_client_new_flags(
+                256,
+                262_144,
+                8_388_608,
+                65_536,
+                b"tok".as_ptr(),
+                3,
+                FLAG_RESUME | FLAG_PRIMARY_RESUME,
+            )
+        };
+        assert_eq!(waf_resume_adopt(handle, 0, 7, 1_000, 22, 0), 0);
+        feed(handle, &hello());
+        assert_eq!(
+            closed_records(handle),
+            vec![(7, code::INVALID_STREAM)],
+            "no `RESUME` was legal, so nothing was retained"
         );
         waf_client_free(handle);
     }

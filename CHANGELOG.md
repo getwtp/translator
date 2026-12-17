@@ -1,5 +1,54 @@
 # Changelog
 
+## 1.11.0 — 2026-12-17
+
+A session can now be picked up where another host left it. Resumption inside one
+host was already the core's: it holds the streams, loses a carrier and moves
+them. Across hosts nothing carries that memory, so a second tab, a second
+browser or a second machine that is handed a token had an empty stream table —
+its `RESUME` named nothing, and §7.4 makes an id absent from `RESUME` an id the
+relay ends. Every stream the departed host had died at the handoff, and no
+export could say otherwise.
+
+Four additive exports and no changed one:
+
+- **`waf_session_token(handle, dst, cap)`** — copies the token this client would
+  present on its next carrier (§8.4) without spending it. An empty buffer
+  answers the token's length. The value a host shows to whoever picks the session
+  up.
+- **`waf_stream_offsets(handle, stream, dst)`** — the two offsets of one live
+  stream as this side counted them, `sent` then `received`, each a little-endian
+  `u32`. `-2` for an id this session does not hold.
+- **`WAF_FLAG_PRIMARY_RESUME` (`0x8`) on `waf_client_new_flags`** — the first
+  carrier is the recovery one, so its `RESUME` is the first frame after the
+  relay's `HELLO` on the connection the client was created with. A host picking a
+  session up has one transport, not two, and §7.1 asks nothing more of a recovery
+  carrier than that ordering. The bit implies `WAF_FLAG_RESUME`.
+- **`waf_resume_adopt(handle, carrier, stream, recv_offset, sent_offset, flags)`**
+  — adopts a retained stream this handle has never held, on the recovery carrier,
+  so the `RESUME` that carrier sends names it. Adoption seeds what is *asked
+  for*; `RESUMED` remains the authority on what survived, and an id it omits ends
+  the stream with `INVALID_STREAM` as it always did. A stream this session
+  already holds is refused rather than replaced, a reset stream is not
+  resumable, and a client that will never send `RESUME` — no `WAF_FLAG_RESUME`,
+  or a session that settled on version 1 — is refused with `BLOCKED_BY_POLICY`.
+
+Adoption on the primary happens before that carrier's `HELLO` settles the
+version, so a session that has not settled yet accepts one: if the answer is
+version 1, no `RESUME` was ever legal and the adopted id ends with
+`INVALID_STREAM` by name.
+
+An adopted stream has no replay buffer here, so its `replay_base` starts at the
+offset the host says it sent: a relay that asks for bytes below that gets
+`RESET` with `INTERNAL` instead of a resume with a hole, and one that claims to
+have sent fewer bytes than the host already received is the
+`PROTOCOL_VIOLATION` fault §7.4 makes it. A handoff therefore fails loudly in
+both directions rather than finishing a file that is short or duplicated.
+
+The ABI is documented in `getwtp/wayfarer`'s `docs/design/002-translator-api.md`
+(the file this crate never carried) in the pull request that brings those
+signatures, before this code.
+
 ## 1.10.1 — 2026-12-17
 
 Three lengths the peer chooses could stop every client, in the shipped wasm. The

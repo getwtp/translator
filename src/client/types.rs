@@ -37,6 +37,13 @@ pub struct Config {
     /// host that has nothing to resume keeps the `HELLO` it has always sent and
     /// every attach stays a capacity attach (§7.1, §7.5).
     pub resume: bool,
+    /// §7.1: the *first* carrier this session opens is a recovery, so the
+    /// `RESUME` it sends is the first frame after the relay's `HELLO` on the
+    /// connection it was created with. This is the shape a host picking a
+    /// session up has — it holds one transport, not two — and §7.1 asks nothing
+    /// of a recovery carrier beyond its `RESUME` coming first. Implies
+    /// [`Config::resume`].
+    pub primary_resume: bool,
 }
 
 impl Default for Config {
@@ -52,6 +59,7 @@ impl Default for Config {
             datagrams: false,
             webtransport: false,
             resume: false,
+            primary_resume: false,
         }
     }
 }
