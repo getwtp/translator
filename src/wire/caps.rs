@@ -12,6 +12,7 @@
 //! `HELLO` is therefore always v1-encoded and a v1 peer never parses the v2
 //! encoding.
 
+use crate::frame;
 use crate::{Error, Result};
 
 pub const CARRIER: u8 = 0x01;
@@ -114,16 +115,13 @@ pub fn decode(buf: &[u8], encoding: Encoding) -> Result<Vec<Cap>> {
         };
         let len = *buf.get(o).ok_or_else(|| Error::protocol("short caps"))? as usize;
         o += 1;
-        let end = o + len;
-        if end > buf.len() {
-            return Err(Error::protocol("short caps value"));
-        }
+        let value =
+            frame::take(buf, &mut o, len).ok_or_else(|| Error::protocol("short caps value"))?;
         out.push(Cap {
             id,
             required,
-            value: buf[o..end].to_vec(),
+            value: value.to_vec(),
         });
-        o = end;
     }
     Ok(out)
 }

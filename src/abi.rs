@@ -76,6 +76,8 @@ unsafe fn bytes_mut<'a>(ptr: *mut u8, len: usize) -> &'a mut [u8] {
 /// Allocates `len` bytes inside WASM memory. The host frees it with `waf_dealloc`.
 #[no_mangle]
 pub extern "C" fn waf_alloc(len: usize) -> *mut u8 {
+    // The length is the host's, not the wire's: it asks for the buffer it is
+    // about to write into.
     let mut v: Vec<u8> = Vec::with_capacity(len);
     let p = v.as_mut_ptr();
     std::mem::forget(v);

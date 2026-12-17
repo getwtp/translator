@@ -87,13 +87,17 @@ pub fn decode(payload: &[u8], encoding: Encoding) -> Result<Hello> {
     if session_len > 16 {
         return Err(Error::protocol("session token over 16 bytes"));
     }
-    let session = take(payload, &mut o, session_len)?.to_vec();
+    let session = frame::take(payload, &mut o, session_len)
+        .ok_or_else(|| Error::protocol("short hello"))?
+        .to_vec();
 
     let token_len = frame::get_u16(payload, &mut o)? as usize;
     if token_len > 256 {
         return Err(Error::protocol("auth token over 256 bytes"));
     }
-    let token = take(payload, &mut o, token_len)?.to_vec();
+    let token = frame::take(payload, &mut o, token_len)
+        .ok_or_else(|| Error::protocol("short hello"))?
+        .to_vec();
 
     let max_streams = frame::get_u32(payload, &mut o)?;
     let init_stream_window = frame::get_u32(payload, &mut o)?;
@@ -101,9 +105,9 @@ pub fn decode(payload: &[u8], encoding: Encoding) -> Result<Hello> {
     let max_frame = frame::get_u32(payload, &mut o)?;
     let max_datagram = frame::get_u16(payload, &mut o)?;
 
-    let (caps_len, used) = frame::get_varint(&payload[o..])?;
-    o += used;
-    let caps_bytes = take(payload, &mut o, caps_len as usize)?;
+    let caps_len = frame::get_varint_at(payload, &mut o)?;
+    let caps_bytes = frame::take(payload, &mut o, caps_len as usize)
+        .ok_or_else(|| Error::protocol("short hello"))?;
     let caps = caps::decode(caps_bytes, encoding)?;
     if o != payload.len() {
         return Err(Error::protocol("trailing bytes after hello"));
@@ -120,14 +124,4 @@ pub fn decode(payload: &[u8], encoding: Encoding) -> Result<Hello> {
         max_datagram,
         caps,
     })
-}
-
-fn take<'a>(buf: &'a [u8], o: &mut usize, len: usize) -> Result<&'a [u8]> {
-    let end = *o + len;
-    if end > buf.len() {
-        return Err(Error::protocol("short hello"));
-    }
-    let slice = &buf[*o..end];
-    *o = end;
-    Ok(slice)
 }
