@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.10.1 — 2026-12-17
+
+Three lengths the peer chooses could stop every client, in the shipped wasm. The
+wire decoders added a length from the frame to an offset in `usize`; where
+`usize` is 32 bits, which is what the artifact has, the sum wraps, the check
+against `buf.len()` passes, and the slice behind it panics. A 32-byte `HELLO`
+with a caps length of `u32::MAX` was enough, and it is the first frame a relay
+sends. `parse_frame`'s length check had the same shape once `max_frame` was
+large enough, and `max_frame` is configuration: neither `Config` nor the flags
+cap it. The third was not a wrap: `RESUMED`'s entry count went to
+`Vec::with_capacity` before the payload had shown it could hold that many, so
+nine bytes asked for four gigabytes of reservation.
+
+None of the three fails on x86_64, so `cargo test` and the fuzzer stayed green
+over them. The wire parser now has one bounds check — the offset is compared to
+the buffer first and the length against what is left, never added to the offset
+first — and CI runs the wire tests on `i686-unknown-linux-gnu`, where `usize` is
+32 bits, so a red there is a red that native jobs cannot show.
+
+### Fixed
+
+- **A length added to an offset cannot wrap.** `frame::fits`/`frame::take` bound
+  every "take N bytes at offset o" in the crate: `HELLO`'s session, token and
+  caps, `CONNECT`'s options, the caps list, `parse_frame`, the string and
+  integer readers, the resolved address list and the reason string. The old
+  checks were load-bearing in the order they stood; they now live in the helper,
+  which is the only place that has to stay right.
+- **`RESUMED` reserves only for what arrived.** The entry count is clamped to the
+  payload before `Vec::with_capacity`, and the wire count in `RESOLVED` is
+  clamped the same way; the other reservations are entry lists already built
+  from received data, or `waf_alloc`'s host-supplied length.
+- **The wire tests run on a 32-bit target.** Job `wire tests on a 32-bit target
+  (i686, where usize wraps)`. The wire format does not change: valid frames
+  decode exactly as before and invalid ones now return an error instead of
+  trapping. Export count stays at 37.
+
 ## 1.10.0 — 2026-12-17
 
 A session that survives its primary carrier becomes usable from the ABI. Before
