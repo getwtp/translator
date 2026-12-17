@@ -26,7 +26,28 @@ impl Client {
     /// attaching a second carrier to a version-1 connection, and §8.4 makes the
     /// token single-use, so there has to be one to present.
     pub fn attach(&mut self) -> Result<CarrierId> {
-        self.attach_offering(false)
+        self.attach_offering(false, false)
+    }
+
+    /// Attaches a carrier as a **recovery**: the token is presented exactly as
+    /// [`Client::attach`] presents it, and once the relay's `HELLO` confirms
+    /// `stream-resume` this carrier sends `RESUME` as its first frame (§7.1).
+    ///
+    /// That frame is what fences the carrier the resumed streams came off
+    /// (§7.5), so this is only for a carrier the host has already lost. A host
+    /// that wants *capacity* calls [`Client::attach`]: same `HELLO`, same token,
+    /// no `RESUME`, nothing fenced.
+    ///
+    /// Refused unless [`Config::resume`] was set, because a client that never
+    /// offered the capability cannot send the frame.
+    pub fn attach_resume(&mut self) -> Result<CarrierId> {
+        if !self.cfg.resume {
+            return Err(Error::new(
+                crate::code::BLOCKED_BY_POLICY,
+                "resume not enabled",
+            ));
+        }
+        self.attach_offering(false, true)
     }
 
     /// Attaches the carrier that carries datagrams: its `HELLO` offers
@@ -41,10 +62,10 @@ impl Client {
                 "datagrams not enabled",
             ));
         }
-        self.attach_offering(true)
+        self.attach_offering(true, false)
     }
 
-    fn attach_offering(&mut self, datagrams: bool) -> Result<CarrierId> {
+    fn attach_offering(&mut self, datagrams: bool, resume: bool) -> Result<CarrierId> {
         if let Some(c) = self.session.error() {
             return Err(Error::new(c.code, "session ended"));
         }
@@ -61,6 +82,7 @@ impl Client {
         let hello = handshake::offer(&self.cfg, &mut self.session, datagrams);
         let mut carrier = Carrier::new(self.cfg.init_session_window);
         carrier.datagrams = datagrams;
+        carrier.resume_wanted = resume;
         carrier.preface();
         carrier.queue(frame::HELLO, 0, 0, &hello);
         carrier.hello_sent = true;

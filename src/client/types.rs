@@ -32,6 +32,11 @@ pub struct Config {
     /// has and promises nothing else. Off by default, and implied by
     /// [`Config::datagrams`], which still offers both.
     pub webtransport: bool,
+    /// §3.5: offer `session-resume` and `stream-resume`, and send `RESUME` on a
+    /// carrier attached with [`Client::attach_resume`]. Off by default, so a
+    /// host that has nothing to resume keeps the `HELLO` it has always sent and
+    /// every attach stays a capacity attach (§7.1, §7.5).
+    pub resume: bool,
 }
 
 impl Default for Config {
@@ -46,6 +51,7 @@ impl Default for Config {
             max_datagram: crate::wire::MAX_DATAGRAM_V2,
             datagrams: false,
             webtransport: false,
+            resume: false,
         }
     }
 }

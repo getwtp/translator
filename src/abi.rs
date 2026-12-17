@@ -105,6 +105,19 @@ pub const FLAG_WEBTRANSPORT: u32 = 0x2;
 /// both asks for exactly what this bit alone asks for.
 pub const FLAG_DATAGRAMS: u32 = 0x1;
 
+/// A `waf_client_new_flags` bit: offer `session-resume` and `stream-resume`
+/// (§3.5), so a carrier attached with [`waf_attach`] can send `RESUME`.
+/// `waf_attach`'s flags decide whether a given carrier is a recovery or a
+/// capacity attach; this bit only says the host can do the former at all.
+pub const FLAG_RESUME: u32 = 0x4;
+
+/// A `waf_attach` bit: this carrier is a **recovery**. Its `HELLO` presents the
+/// token exactly like a capacity attach, and once the relay's `HELLO` confirms
+/// `stream-resume` it sends `RESUME` as its first frame (§7.1), fencing the
+/// carrier the resumed streams came off (§7.5). Clear means capacity: the
+/// carrier joins the session and fences nothing.
+pub const ATTACH_RESUME: u32 = 0x1;
+
 /// Creates a client. Returns 0 when the arguments are unusable.
 ///
 /// # Safety
@@ -133,7 +146,8 @@ pub unsafe extern "C" fn waf_client_new(
 ///
 /// A separate export, so every host that calls `waf_client_new` keeps the exact
 /// behaviour it has: the ABI is a contract and this is an addition. Every bit
-/// outside [`FLAG_DATAGRAMS`] and [`FLAG_WEBTRANSPORT`] is reserved and zero.
+/// outside [`FLAG_DATAGRAMS`], [`FLAG_WEBTRANSPORT`] and [`FLAG_RESUME`] is
+/// reserved and zero.
 ///
 /// # Safety
 /// `token_ptr`/`token_len` must describe a readable buffer, or be null and 0.
@@ -159,6 +173,7 @@ pub unsafe extern "C" fn waf_client_new_flags(
         max_datagram: crate::wire::MAX_DATAGRAM_V2,
         datagrams: flags & FLAG_DATAGRAMS != 0,
         webtransport: flags & FLAG_WEBTRANSPORT != 0,
+        resume: flags & FLAG_RESUME != 0,
     };
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut clients) = CLIENTS.lock() {
@@ -166,6 +181,101 @@ pub unsafe extern "C" fn waf_client_new_flags(
         return handle;
     }
     0
+}
+
+/// Attaches another carrier to the session, presenting the token the last
+/// `HELLO` response issued. Returns the carrier id, or a negative code. The host
+/// never supplies the token: the core built it from the session it already holds
+/// (§7.6), which is why this is an attach and not a token setter.
+///
+/// `flags` is [`ATTACH_RESUME`] or zero, and that bit is the whole
+/// discriminator: zero joins the session as capacity and fences nothing; set
+/// sends `RESUME` after the relay's `HELLO` and fences the carrier the streams
+/// came off (§7.1, §7.5).
+#[no_mangle]
+pub extern "C" fn waf_attach(handle: u32, flags: u32) -> i32 {
+    with(handle, |c| {
+        let attached = if flags & ATTACH_RESUME != 0 {
+            c.attach_resume()
+        } else {
+            c.attach()
+        };
+        match attached {
+            Ok(id) => id as i32,
+            Err(e) => map_err(e),
+        }
+    })
+    .unwrap_or(INVALID)
+}
+
+/// Bytes of frames waiting for one carrier, so a host can size the buffer it
+/// hands to [`waf_take_carrier_output`]. `waf_pending_output_len` is the primary
+/// carrier's.
+#[no_mangle]
+pub extern "C" fn waf_carrier_pending_len(handle: u32, carrier: u32) -> i32 {
+    with(handle, |c| c.carrier_output_len(carrier) as i32).unwrap_or(INVALID)
+}
+
+/// Copies one carrier's queued frames into `dst`, stopping at a frame boundary
+/// exactly like [`waf_take_output`]. A buffer too small for the next whole frame
+/// copies nothing and that frame stays queued.
+///
+/// # Safety
+/// `dst`/`cap` must describe a writable buffer.
+#[no_mangle]
+pub unsafe extern "C" fn waf_take_carrier_output(
+    handle: u32,
+    carrier: u32,
+    dst: *mut u8,
+    cap: usize,
+) -> i32 {
+    let out = bytes_mut(dst, cap);
+    match with(handle, |c| c.drain_carrier_output(carrier, out)) {
+        None => INVALID,
+        Some(n) => n as i32,
+    }
+}
+
+/// Feeds bytes from one carrier's transport. Returns 0, or a negative WTP code.
+///
+/// # Safety
+/// `ptr`/`len` must describe a readable buffer.
+#[no_mangle]
+pub unsafe extern "C" fn waf_on_carrier_bytes(
+    handle: u32,
+    carrier: u32,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    let input = bytes(ptr, len);
+    match with(handle, |c| c.on_carrier_bytes(carrier, input)) {
+        None => INVALID,
+        Some(Err(e)) => map_err(e),
+        Some(Ok(())) => 0,
+    }
+}
+
+/// 1 once both `HELLO`s have been exchanged on this carrier.
+#[no_mangle]
+pub extern "C" fn waf_carrier_ready(handle: u32, carrier: u32) -> i32 {
+    with(handle, |c| i32::from(c.carrier_ready(carrier))).unwrap_or(INVALID)
+}
+
+/// 1 while a recovery carrier is waiting for `RESUMED` (§7.1): the host must not
+/// open streams on it until this clears.
+#[no_mangle]
+pub extern "C" fn waf_carrier_awaiting_resumed(handle: u32, carrier: u32) -> i32 {
+    with(handle, |c| i32::from(c.carrier_awaiting_resumed(carrier))).unwrap_or(INVALID)
+}
+
+/// The host's transport for this carrier is gone. The session continues on its
+/// other carriers and ends when this was the last one.
+#[no_mangle]
+pub extern "C" fn waf_close_carrier(handle: u32, carrier: u32) -> i32 {
+    match with(handle, |c| c.close_carrier(carrier)) {
+        None => INVALID,
+        Some(()) => 0,
+    }
 }
 
 #[no_mangle]
@@ -704,6 +814,51 @@ mod tests {
         out
     }
 
+    /// A version-2 relay's `HELLO` that serves the resume handshake: the two
+    /// session-scoped capabilities next to the carrier it answers on (§3.5).
+    fn hello_v2_resume(token: &[u8]) -> Vec<u8> {
+        use crate::wire::caps::{Encoding, CARRIER, SESSION_RESUME, STREAM_RESUME};
+        use crate::wire::hello::{encode, Hello};
+        let h = Hello {
+            version: 2,
+            session: token.to_vec(),
+            token: Vec::new(),
+            max_streams: 256,
+            init_stream_window: 262_144,
+            init_session_window: 8_388_608,
+            max_frame: 65_536,
+            max_datagram: crate::wire::MAX_DATAGRAM_V2,
+            caps: vec![
+                crate::wire::caps::Cap::new(CARRIER, false, &[1]),
+                crate::wire::caps::Cap::new(SESSION_RESUME, false, &[]),
+                crate::wire::caps::Cap::new(STREAM_RESUME, false, &[]),
+            ],
+        };
+        let mut out = frame::PREFACE.to_vec();
+        frame::put_frame(
+            &mut out,
+            frame::HELLO,
+            0,
+            0,
+            &encode(&h, Encoding::V2).unwrap(),
+        );
+        out
+    }
+
+    /// Everything queued for one carrier, taken whole.
+    fn carrier_output(handle: u32, carrier: u32) -> Vec<u8> {
+        let len = waf_carrier_pending_len(handle, carrier);
+        assert!(len >= 0, "a known carrier: {len}");
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; len as usize];
+        let n = unsafe { waf_take_carrier_output(handle, carrier, buf.as_mut_ptr(), buf.len()) }
+            as usize;
+        buf.truncate(n);
+        buf
+    }
+
     fn datagram(id: u32, payload: &[u8]) -> Vec<u8> {
         let mut msg = Vec::new();
         frame::put_frame(&mut msg, frame::DATAGRAM, 0, id, payload);
@@ -940,7 +1095,17 @@ mod tests {
                 waf_peer_error(unknown, 0, buf.as_mut_ptr(), buf.len()),
                 INVALID
             );
+            assert_eq!(waf_attach(unknown, 0), INVALID);
+            assert_eq!(
+                waf_take_carrier_output(unknown, 2, buf.as_mut_ptr(), buf.len()),
+                INVALID
+            );
+            assert_eq!(waf_on_carrier_bytes(unknown, 2, buf.as_ptr(), 0), INVALID);
         }
+        assert_eq!(waf_carrier_pending_len(unknown, 2), INVALID);
+        assert_eq!(waf_carrier_ready(unknown, 2), INVALID);
+        assert_eq!(waf_carrier_awaiting_resumed(unknown, 2), INVALID);
+        assert_eq!(waf_close_carrier(unknown, 2), INVALID);
         assert_eq!(waf_ready(unknown), INVALID);
         assert_eq!(waf_readable_pending(unknown), INVALID);
         assert_eq!(waf_closed_pending(unknown), INVALID);
@@ -1394,6 +1559,61 @@ mod tests {
             0,
             "nothing went out for a datagram that was refused"
         );
+        waf_client_free(handle);
+    }
+
+    /// §7.1, §7.5: the attach export takes no token — the core built the `HELLO`
+    /// from the session it holds — and its one flag is the whole discriminator.
+    /// Zero joins as capacity and sends one `HELLO`; the bit sends `RESUME`.
+    #[test]
+    fn a_host_attaches_a_carrier_and_the_flag_decides_attach_from_resume() {
+        use crate::wire::caps::{SESSION_RESUME, STREAM_RESUME};
+        let handle = fresh_client_flags(FLAG_RESUME);
+        let (_, entries) = offer_of(handle);
+        assert!(entries.iter().any(|(id, _, _)| *id == SESSION_RESUME));
+        assert!(entries.iter().any(|(id, _, _)| *id == STREAM_RESUME));
+
+        feed(handle, &hello_v2_resume(b"tok-1"));
+
+        // Capacity: preface and one HELLO, then nothing.
+        let capacity = waf_attach(handle, 0);
+        assert!(capacity > 0, "a carrier id, not a code: {capacity}");
+        let sent = out_frames(&carrier_output(handle, capacity as u32));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, frame::HELLO);
+        let hello = hello_v2_resume(b"tok-2");
+        assert_eq!(
+            unsafe { waf_on_carrier_bytes(handle, capacity as u32, hello.as_ptr(), hello.len()) },
+            0
+        );
+        assert_eq!(waf_carrier_ready(handle, capacity as u32), 1);
+        assert_eq!(
+            waf_carrier_pending_len(handle, capacity as u32),
+            0,
+            "zero flags: a capacity attach fences nothing"
+        );
+
+        // Recovery: the same export, the one bit that says why.
+        let recovery = waf_attach(handle, ATTACH_RESUME);
+        assert!(recovery > 0);
+        assert_eq!(waf_carrier_awaiting_resumed(handle, recovery as u32), 0);
+        let _ = carrier_output(handle, recovery as u32);
+        let hello = hello_v2_resume(b"tok-3");
+        assert_eq!(
+            unsafe { waf_on_carrier_bytes(handle, recovery as u32, hello.as_ptr(), hello.len()) },
+            0
+        );
+        assert_eq!(waf_carrier_awaiting_resumed(handle, recovery as u32), 1);
+        let sent = out_frames(&carrier_output(handle, recovery as u32));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].0,
+            frame::RESUME,
+            "the first frame after the relay's HELLO"
+        );
+
+        assert_eq!(waf_close_carrier(handle, capacity as u32), 0);
+        assert_eq!(waf_carrier_pending_len(handle, capacity as u32), 0);
         waf_client_free(handle);
     }
 }

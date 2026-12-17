@@ -28,7 +28,7 @@ use crate::carrier::{CarrierId, Peer};
 /// §3.5 says `carrier`'s value list "may repeat. Repeat the entry once per
 /// value", and a relay reads one value per entry: each carrier value is its own
 /// entry here, never a packed list a reader would see as only its first value.
-fn client_caps(webtransport: bool, datagrams: bool) -> Vec<Cap> {
+fn client_caps(webtransport: bool, datagrams: bool, resume: bool) -> Vec<Cap> {
     let mut caps = vec![Cap::new(caps::CARRIER, false, &[caps::CARRIER_WS])];
     if webtransport {
         caps.push(Cap::new(
@@ -49,6 +49,13 @@ fn client_caps(webtransport: bool, datagrams: bool) -> Vec<Cap> {
     // schedules by them, and this is the offer the pinned
     // `caps-v1-downgrade` vector describes.
     caps.push(Cap::new(caps::PRIORITY, false, &[1]));
+    if resume {
+        // §3.5: both are session-scoped and both are empty-valued. §3.5.2 makes
+        // `stream-resume` meaningless without `session-resume`, so a host that
+        // can resume streams advertises both or neither.
+        caps.push(Cap::new(caps::SESSION_RESUME, false, &[]));
+        caps.push(Cap::new(caps::STREAM_RESUME, false, &[]));
+    }
     if datagrams {
         // §3.5.2: `0` is best effort, which is what a carrier that can drop
         // allows. Required, because an association whose datagrams the peer will
@@ -96,7 +103,7 @@ pub(crate) fn offer(cfg: &Config, session: &mut Session, datagrams: bool) -> Vec
         // vector carries an empty list, and a v2 client's offer is the pinned
         // `caps-v1-downgrade` one.
         caps: if cfg.version >= VERSION_V2 {
-            client_caps(webtransport, datagrams)
+            client_caps(webtransport, datagrams, cfg.resume)
         } else {
             Vec::new()
         },
@@ -188,6 +195,13 @@ impl Client {
         // chain, and §2.3 forbids attaching a second carrier to one anyway.
         if selected >= VERSION_V2 {
             self.session.rotate_token(peer.session);
+        }
+        // §7.1: `RESUME` is the first frame after the relay's `HELLO`, and only
+        // that frame tells this side `stream-resume` was negotiated. A carrier
+        // the host attached for capacity never gets here with the flag set and
+        // sends nothing extra (§7.5).
+        if self.carrier(cid)?.resume_wanted {
+            return self.start_resume(cid);
         }
         Ok(())
     }
