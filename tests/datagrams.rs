@@ -35,6 +35,32 @@ fn settled() -> Client {
     c
 }
 
+/// A host that carries WebTransport and no datagram channel: the second flag
+/// bit's client (translator#40).
+fn carrier_only_client() -> Client {
+    Client::new(Config {
+        webtransport: true,
+        ..Config::default()
+    })
+}
+
+fn settled_carrier_only() -> Client {
+    let mut c = carrier_only_client();
+    c.take_output();
+    c.on_bytes(&v2_relay(b"tok-1", &[], 65_536)).unwrap();
+    c
+}
+
+/// The `max_datagram` field of the `HELLO` this client offered.
+fn offered_max_datagram(client: &mut Client) -> u16 {
+    let sent = frames(&client.take_output());
+    assert_eq!(sent.len(), 1, "the preface and one HELLO");
+    assert_eq!(sent[0].0, frame::HELLO);
+    hello::decode(&sent[0].3, caps::Encoding::V1)
+        .expect("a decodable HELLO")
+        .max_datagram
+}
+
 fn datagram_frame(id: u32, payload: &[u8]) -> Vec<u8> {
     one(frame::DATAGRAM, 0, id, payload)
 }
@@ -455,4 +481,178 @@ fn a_reliable_carrier_can_be_asked_for_outright() {
     let mut buf = [0u8; 4];
     assert_eq!(c.read_datagram(id, &mut buf).unwrap(), Some(2));
     assert_eq!(&buf[..2], b"ok");
+}
+
+// ---- the two bits, one capability each (translator#40) --------------------
+//
+// `datagrams` and `webtransport` are separate claims: the first is "offer the
+// carrier and its datagram channel", the second "offer the carrier, nothing
+// else". Every flag value has its own offer, and a host that offers carrier `3`
+// without offering `4` is refused datagrams rather than silently dropping them.
+
+#[test]
+fn the_carrier_only_offer_is_the_webtransport_carrier_and_no_channel() {
+    let mut c = carrier_only_client();
+    let (version, _session, caps) = offer(&mut c);
+    assert_eq!(version, 2);
+    assert_eq!(
+        carrier_values(&caps),
+        vec![caps::CARRIER_WS, caps::CARRIER_WEBTRANSPORT],
+        "§3.5.1: carrier 3 alone, and never 4 without the channel behind it"
+    );
+    assert!(
+        !caps.iter().any(|c| c.id == caps::DATAGRAM_RELIABILITY),
+        "no reliability entry: this host has no datagram to be reliable about"
+    );
+    assert_eq!(
+        caps.iter()
+            .find(|c| c.id == caps::PRIORITY)
+            .expect("priority")
+            .value,
+        vec![1],
+        "priority is unchanged, which is what keeps the offer a subset of today's"
+    );
+
+    let mut fresh = carrier_only_client();
+    assert_eq!(
+        offered_max_datagram(&mut fresh),
+        0,
+        "draft 02 §4.1: 0 = none, which is what this host accepts"
+    );
+}
+
+#[test]
+fn both_bits_offer_exactly_what_datagrams_alone_offer() {
+    // 0x1 keeps its exact meaning, so 0x3 is 0x1: a host that asks for both
+    // capabilities asks for the offer it already had.
+    let mut both = Client::new(Config {
+        webtransport: true,
+        datagrams: true,
+        ..Config::default()
+    });
+    let (both_version, _session, both_caps) = offer(&mut both);
+    let mut alone = datagram_client();
+    let (alone_version, _session2, alone_caps) = offer(&mut alone);
+
+    let entries = |caps: &[Cap]| -> Vec<(u8, bool, Vec<u8>)> {
+        caps.iter()
+            .map(|c| (c.id, c.required, c.value.clone()))
+            .collect()
+    };
+    assert_eq!(both_version, alone_version);
+    assert_eq!(
+        entries(&both_caps),
+        entries(&alone_caps),
+        "0x1 | 0x2 is 0x1: no fourth entry, no second reliability, no reordering"
+    );
+    assert_eq!(carrier_values(&both_caps).len(), 3);
+
+    let mut fresh = Client::new(Config {
+        webtransport: true,
+        datagrams: true,
+        ..Config::default()
+    });
+    assert_eq!(
+        offered_max_datagram(&mut fresh),
+        1200,
+        "a datagram-capable host still advertises the §11 size"
+    );
+}
+
+#[test]
+fn the_carrier_only_host_keeps_the_offer_every_host_already_sends_without_either_bit() {
+    // 0x0 is untouched, field for field: the pinned `caps-v1-downgrade` offer
+    // (`tests/vectors.rs`), including the 1200-byte datagram limit.
+    let mut c = Client::new(Config::default());
+    assert_eq!(
+        offered_max_datagram(&mut c),
+        1200,
+        "flags 0 keeps the max_datagram it has always sent"
+    );
+}
+
+#[test]
+fn a_carrier_only_host_cannot_open_an_association() {
+    let mut c = settled_carrier_only();
+    let err = c
+        .open_udp("127.0.0.1", 5000, ConnectOpts::default())
+        .expect_err("no datagram capability was offered");
+    assert_eq!(err.code, code::BLOCKED_BY_POLICY);
+    assert!(
+        c.take_output().is_empty(),
+        "nothing was sent for an association that was refused"
+    );
+}
+
+#[test]
+fn a_carrier_only_host_is_refused_a_datagram_send() {
+    // The honesty the split exists for: a host that withdrew the channel is told
+    // no through the ABI's own call, not left to watch its datagrams vanish.
+    let mut c = settled_carrier_only();
+    let tcp = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    let err = c
+        .write_datagram(tcp, b"nope")
+        .expect_err("datagrams were never offered");
+    assert_eq!(err.code, code::BLOCKED_BY_POLICY);
+    assert!(c.take_output().is_empty(), "and nothing went on the wire");
+}
+
+#[test]
+fn a_datagram_on_a_carrier_only_session_is_refused() {
+    let mut c = settled_carrier_only();
+    let tcp = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+
+    c.on_bytes(&datagram_frame(tcp, b"across")).unwrap();
+    let sent = frames(&c.take_output());
+    assert_eq!(sent.len(), 1, "exactly one answer");
+    assert_eq!(sent[0].0, frame::RESET);
+    assert_eq!(sent[0].2, tcp);
+    let reset = u16::from_le_bytes([sent[0].3[0], sent[0].3[1]]);
+    assert_eq!(
+        reset,
+        code::BLOCKED_BY_POLICY,
+        "§5.3: refused, never queued for a host that has no way to read it"
+    );
+    assert_eq!(c.poll().closed, vec![(tcp, code::BLOCKED_BY_POLICY)]);
+    assert_eq!(c.connection_error(), None, "the session survived");
+}
+
+#[test]
+fn attach_offers_the_carrier_this_host_can_carry() {
+    // Today `attach` offered no WebTransport at all; a carrier-only host is the
+    // one that needs it, because it can serve `3` and must not claim `4`.
+    let mut c = settled_carrier_only();
+    let second = c.attach().unwrap();
+    let (version, _session, caps) = carrier_offer(&mut c, second);
+    assert_eq!(version, 2);
+    assert_eq!(
+        carrier_values(&caps),
+        vec![caps::CARRIER_WS, caps::CARRIER_WEBTRANSPORT],
+        "the attached carrier offers 3 and not 4"
+    );
+    assert!(!caps.iter().any(|c| c.id == caps::DATAGRAM_RELIABILITY));
+}
+
+#[test]
+fn a_carrier_only_host_cannot_attach_a_datagram_carrier() {
+    let mut c = settled_carrier_only();
+    let err = c
+        .attach_datagram()
+        .expect_err("no datagram capability to attach one for");
+    assert_eq!(err.code, code::BLOCKED_BY_POLICY);
+}
+
+#[test]
+fn a_plain_websocket_host_still_offers_no_webtransport() {
+    // `attach` on a host that asked for neither bit is what it has always been:
+    // the WebSocket carrier, so no relay reads a WebTransport offer from a
+    // WebSocket-only host.
+    let mut c = Client::new(Config::default());
+    c.take_output();
+    c.on_bytes(&v2_relay(b"tok-1", &[], 65_536)).unwrap();
+    let second = c.attach().unwrap();
+    let (_version, _session, caps) = carrier_offer(&mut c, second);
+    assert_eq!(carrier_values(&caps), vec![caps::CARRIER_WS]);
 }

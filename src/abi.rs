@@ -91,8 +91,18 @@ pub unsafe extern "C" fn waf_dealloc(ptr: *mut u8, len: usize) {
     }
 }
 
+/// A `waf_client_new_flags` bit: carry WebTransport. The `HELLO` offers carrier
+/// `3` alone — no `4`, no `datagram-reliability`, and `max_datagram = 0` — for a
+/// host that has the carrier and no datagram send or receive. `waf_open_udp` and
+/// `waf_send_datagram` stay refused, and an inbound `DATAGRAM` is refused too.
+pub const FLAG_WEBTRANSPORT: u32 = 0x2;
+
 /// A `waf_client_new_flags` bit: offer datagrams. Until it is set, this client
 /// sends the `HELLO` it has always sent and refuses every `DATAGRAM` (§5.3).
+///
+/// It means what it has always meant — carrier `3` and `4` plus
+/// `datagram-reliability` — and it implies [`FLAG_WEBTRANSPORT`], so setting
+/// both asks for exactly what this bit alone asks for.
 pub const FLAG_DATAGRAMS: u32 = 0x1;
 
 /// Creates a client. Returns 0 when the arguments are unusable.
@@ -123,7 +133,7 @@ pub unsafe extern "C" fn waf_client_new(
 ///
 /// A separate export, so every host that calls `waf_client_new` keeps the exact
 /// behaviour it has: the ABI is a contract and this is an addition. Every bit
-/// outside [`FLAG_DATAGRAMS`] is reserved and zero.
+/// outside [`FLAG_DATAGRAMS`] and [`FLAG_WEBTRANSPORT`] is reserved and zero.
 ///
 /// # Safety
 /// `token_ptr`/`token_len` must describe a readable buffer, or be null and 0.
@@ -148,6 +158,7 @@ pub unsafe extern "C" fn waf_client_new_flags(
         version: crate::VERSION_MAX,
         max_datagram: crate::wire::MAX_DATAGRAM_V2,
         datagrams: flags & FLAG_DATAGRAMS != 0,
+        webtransport: flags & FLAG_WEBTRANSPORT != 0,
     };
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut clients) = CLIENTS.lock() {
@@ -1286,6 +1297,102 @@ mod tests {
             waf_closed_pending(handle),
             1,
             "the record that did not fit is still there"
+        );
+        waf_client_free(handle);
+    }
+
+    // ---- the two flags, one capability each (translator#40) -------------
+
+    fn fresh_client_flags(flags: u32) -> u32 {
+        let handle = unsafe {
+            waf_client_new_flags(256, 262_144, 8_388_608, 65_536, std::ptr::null(), 0, flags)
+        };
+        assert_ne!(handle, 0);
+        handle
+    }
+
+    /// The `HELLO` a fresh handle offered, as `(max_datagram, entries)`.
+    fn offer_of(handle: u32) -> (u16, Vec<(u8, bool, Vec<u8>)>) {
+        let sent = out_frames(&output(handle));
+        assert_eq!(sent.len(), 1, "the preface and one HELLO");
+        assert_eq!(sent[0].0, frame::HELLO);
+        let h = crate::wire::hello::decode(&sent[0].3, crate::wire::caps::Encoding::V1)
+            .expect("a decodable HELLO");
+        let entries = h
+            .caps
+            .iter()
+            .map(|c| (c.id, c.required, c.value.clone()))
+            .collect();
+        (h.max_datagram, entries)
+    }
+
+    fn carriers_offered(entries: &[(u8, bool, Vec<u8>)]) -> Vec<u8> {
+        use crate::wire::caps::CARRIER;
+        entries
+            .iter()
+            .filter(|(id, _, value)| *id == CARRIER && value.len() == 1)
+            .map(|(_, _, value)| value[0])
+            .collect()
+    }
+
+    /// `waf_client_new_flags(..., 0x2)`: carrier `3`, no `4`, no
+    /// `datagram-reliability`, and `max_datagram = 0` (§4.1: 0 = none).
+    #[test]
+    fn a_carrier_only_handle_offers_webtransport_and_withdraws_the_channel() {
+        use crate::wire::caps::{CARRIER_WEBTRANSPORT, CARRIER_WS, DATAGRAM_RELIABILITY};
+        let handle = fresh_client_flags(FLAG_WEBTRANSPORT);
+        let (max_datagram, entries) = offer_of(handle);
+        assert_eq!(
+            carriers_offered(&entries),
+            vec![CARRIER_WS, CARRIER_WEBTRANSPORT],
+            "0x2 is carrier 3 alone"
+        );
+        assert_eq!(max_datagram, 0, "no datagram will be accepted");
+        assert!(
+            !entries.iter().any(|(id, _, _)| *id == DATAGRAM_RELIABILITY),
+            "no datagram-reliability for a host with no datagram channel"
+        );
+        waf_client_free(handle);
+    }
+
+    /// The compatibility claim, byte for byte: `0x1` still offers what it
+    /// offered before the split, so `0x3` is `0x1`.
+    #[test]
+    fn both_flags_offer_the_bytes_the_datagram_flag_alone_offers() {
+        let alone = fresh_client_flags(FLAG_DATAGRAMS);
+        let both = fresh_client_flags(FLAG_DATAGRAMS | FLAG_WEBTRANSPORT);
+        assert_eq!(
+            output(alone),
+            output(both),
+            "setting the new bit beside the old one changes nothing"
+        );
+        waf_client_free(alone);
+        waf_client_free(both);
+    }
+
+    /// A `0x2` host is told no by the ABI's own datagram calls, before
+    /// anything goes on the wire — the refusal is the point of the split.
+    #[test]
+    fn a_carrier_only_handle_is_refused_both_datagram_calls() {
+        let handle = new_client_flags(FLAG_WEBTRANSPORT);
+        assert_eq!(
+            unsafe { waf_open_udp(handle, b"127.0.0.1".as_ptr(), 9, 5000) },
+            -(code::BLOCKED_BY_POLICY as i32),
+            "no association: the channel was never offered"
+        );
+
+        let tcp = open(handle);
+        assert!(tcp > 0);
+        output(handle);
+        assert_eq!(
+            unsafe { waf_send_datagram(handle, tcp as u32, b"x".as_ptr(), 1) },
+            -(code::BLOCKED_BY_POLICY as i32),
+            "and no send either, rather than a silent drop"
+        );
+        assert_eq!(
+            waf_pending_output_len(handle),
+            0,
+            "nothing went out for a datagram that was refused"
         );
         waf_client_free(handle);
     }
