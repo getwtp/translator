@@ -33,6 +33,13 @@ jobs:
           mkdir -p dist
           node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtp.wasm dist/wtp.wasm dist/wtp.names.json --keep-name
           node tools/wasm-names.mjs probe dist/wtp.wasm dist/wtp.names.json --call waf_dealloc --args 268435440,16
+      - name: Keep the pair where a maintainer can fetch it
+        uses: actions/upload-artifact@v4
+        with:
+          name: wtp-names
+          path: dist/
+          if-no-files-found: error
+
 
   wire32:
     name: wire tests on a 32-bit target (i686, where usize wraps)
