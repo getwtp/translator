@@ -251,6 +251,128 @@ fn a_resumed_offset_beyond_what_was_sent_is_a_stream_fault() {
     assert_eq!(c.connection_error(), None);
 }
 
+/// §5.2, §7.4, translator#62: an association never fills a replay buffer — a
+/// datagram is best effort and nothing sent on one is retransmittable — so a
+/// `RESUMED` that reports an offset below what this side sent has no buffer to
+/// rewind. It is refused, and the refusal is the peer's to see; the panic a
+/// slice past the empty buffer produced is gone.
+#[test]
+fn a_resume_that_cannot_rewind_an_association_is_refused_rather_than_trapping() {
+    let mut c = Client::new(Config {
+        resume: true,
+        datagrams: true,
+        ..Config::default()
+    });
+    c.take_output();
+    c.on_bytes(&v2_relay(b"tok-1", &resume_caps(), 65_536))
+        .unwrap();
+    let a = c
+        .open_udp("udp.example", 443, ConnectOpts::default())
+        .unwrap();
+    c.take_output();
+    // The state the trap was found in: the host wrote bytes on an association,
+    // which the ABI accepts, so `sent_offset` is 100 and the buffer is empty.
+    assert_eq!(c.write(a, &[b'a'; 100]).unwrap(), 100);
+    c.take_output();
+    c.close_carrier(c.primary_carrier());
+
+    let second = c.attach_resume().unwrap();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(second, &v2_relay(b"tok-2", &resume_caps(), 65_536))
+        .unwrap();
+    c.take_carrier_output(second);
+
+    c.on_carrier_bytes(
+        second,
+        &one(
+            frame::RESUMED,
+            0,
+            0,
+            &resume::encode(&[resume::StreamState {
+                stream: a,
+                recv_offset: 50,
+                sent_offset: 0,
+                flags: 0,
+                code: 0,
+            }])
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // §7.4: a local retention limit, so `INTERNAL` and the stream's rather than
+    // the session's fault — and it goes to the peer on the carrier that asked.
+    let sent = frames(&c.take_carrier_output(second));
+    assert_eq!(sent.len(), 1, "one answer for the association: {sent:?}");
+    assert_eq!((sent[0].0, sent[0].2), (frame::RESET, a));
+    assert_eq!(
+        u16::from_le_bytes([sent[0].3[0], sent[0].3[1]]),
+        code::INTERNAL
+    );
+    assert_eq!(c.poll().closed, vec![(a, code::INTERNAL)]);
+    assert_eq!(c.connection_error(), None, "the session survived");
+    let again = c
+        .open_udp_on(second, "udp.example", 443, ConnectOpts::default())
+        .expect("a new association opens on the recovered carrier");
+    assert_ne!(again, a, "a stream id is never reused (§8.5)");
+}
+
+/// §7.4, §5.2: an association that owes nothing is resumed without a rewind.
+/// There is no replay buffer on either side of a datagram, so there is nothing
+/// to re-send and no offset to move: it moves to the new carrier whole.
+#[test]
+fn an_association_that_owes_nothing_resumes_without_a_rewind() {
+    let mut c = Client::new(Config {
+        resume: true,
+        datagrams: true,
+        ..Config::default()
+    });
+    c.take_output();
+    c.on_bytes(&v2_relay(b"tok-1", &resume_caps(), 65_536))
+        .unwrap();
+    let a = c
+        .open_udp("udp.example", 443, ConnectOpts::default())
+        .unwrap();
+    c.take_output();
+    c.close_carrier(c.primary_carrier());
+
+    let second = c.attach_resume().unwrap();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(second, &v2_relay(b"tok-2", &resume_caps(), 65_536))
+        .unwrap();
+    c.take_carrier_output(second);
+
+    c.on_carrier_bytes(
+        second,
+        &one(
+            frame::RESUMED,
+            0,
+            0,
+            &resume::encode(&[resume::StreamState {
+                stream: a,
+                recv_offset: 0,
+                sent_offset: 0,
+                flags: 0,
+                code: 0,
+            }])
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+
+    assert!(
+        c.take_carrier_output(second).is_empty(),
+        "nothing is owed: no retransmission and no reset"
+    );
+    assert!(c.poll().closed.is_empty(), "the association survived");
+    assert!(!c.carrier_awaiting_resumed(second));
+    assert_eq!(
+        c.stream_offsets(a),
+        Some((0, 0)),
+        "an association counts no bytes"
+    );
+}
+
 #[test]
 fn a_reported_offset_below_what_was_sent_is_retransmitted_from_this_side_s_count() {
     // §7.4: everything above the offset the relay reports is owed again, and it

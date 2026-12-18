@@ -42,6 +42,8 @@ jobs:
           mkdir -p dist
           node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtp.wasm dist/wtp.wasm dist/wtp.names.json --keep-name
           node tools/wasm-names.mjs probe dist/wtp.wasm dist/wtp.names.json --call waf_dealloc --args 268435440,16
+      - name: Drive a resume of an association through the module a host loads
+        run: node tools/wasm-resume-association.mjs --wasm dist/wtp.wasm
       - name: Keep the pair where a maintainer can fetch it
         uses: actions/upload-artifact@v4
         with:
@@ -119,6 +121,8 @@ jobs:
           cargo build --release --target wasm32-unknown-unknown
           node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtp.wasm dist/wtp.wasm dist/wtp.names.json --keep-name
           node tools/wasm-names.mjs probe dist/wtp.wasm dist/wtp.names.json --call waf_dealloc --args 268435440,16
+      - name: Drive a resume of an association through the module a host loads
+        run: node tools/wasm-resume-association.mjs --wasm dist/wtp.wasm
       - name: Attach the wasm, its name map, and what built them
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

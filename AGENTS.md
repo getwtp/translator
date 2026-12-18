@@ -39,6 +39,7 @@ cargo fmt --check
 cargo build --release --target wasm32-unknown-unknown
 node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtp.wasm dist/wtp.wasm dist/wtp.names.json --keep-name   # the function index -> symbol map
 node tools/wasm-names.mjs probe dist/wtp.wasm dist/wtp.names.json --call waf_dealloc --args 268435440,16   # a trap, resolved
+node tools/wasm-resume-association.mjs --wasm dist/wtp.wasm   # a resume of an association, driven through the ABI a host loads; `--expect-trap` is the control
 ```
 
 ## Rules
