@@ -458,6 +458,102 @@ fn a_datagram_on_a_carrier_that_offered_none_is_refused() {
 }
 
 #[test]
+fn a_datagram_on_a_capable_carrier_that_does_not_own_the_association_is_refused() {
+    // translator#65. §8.3 binds every stream-scoped frame to the carrier its
+    // stream is pinned to, and `DATAGRAM` is the one frame that had no such
+    // branch: a datagrams-capable carrier that was not the owner pushed the
+    // payload anyway. Two things have to be true of the refuser, and both go
+    // through the wire: nothing reaches the host, and the `RESET` is observable
+    // on the carrier the datagram arrived on — a `RESET` on the owning carrier
+    // would leave the peer never learning which carrier was misbound.
+    let mut c = settled();
+    let second = c.attach_datagram().unwrap();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(second, &v2_relay(b"tok-2", &[], 65_536))
+        .unwrap();
+
+    let id = c
+        .open_udp("127.0.0.1", 5000, ConnectOpts::default())
+        .unwrap();
+    c.take_output();
+    c.take_carrier_output(second);
+
+    // On the carrier that owns the association the datagram is delivered.
+    let mut buf = [0u8; 16];
+    c.on_bytes(&datagram_frame(id, b"home")).unwrap();
+    assert_eq!(c.read_datagram(id, &mut buf).unwrap(), Some(4));
+    assert_eq!(&buf[..4], b"home");
+
+    // On a carrier that can carry datagrams but does not own the association,
+    // the same frame is refused.
+    c.on_carrier_bytes(second, &datagram_frame(id, b"astray"))
+        .unwrap();
+    assert!(
+        c.take_output().is_empty(),
+        "the owning carrier answers nothing: it never saw the frame"
+    );
+    let sent = frames(&c.take_carrier_output(second));
+    assert_eq!(sent.len(), 1, "exactly one answer, on the arriving carrier");
+    assert_eq!(sent[0].0, frame::RESET);
+    assert_eq!(sent[0].2, id);
+    let reset = u16::from_le_bytes([sent[0].3[0], sent[0].3[1]]);
+    assert_eq!(
+        reset,
+        code::PROTOCOL_VIOLATION,
+        "the code the `DATA` path refuses a misbound frame with"
+    );
+    assert_eq!(
+        c.poll().closed,
+        vec![(id, code::PROTOCOL_VIOLATION)],
+        "a refusal, not a silent drop: the host is told too"
+    );
+    assert!(!c.datagram_pending(id));
+    assert!(
+        c.read_datagram(id, &mut buf).is_err(),
+        "the payload was never queued for the host"
+    );
+    assert_eq!(c.connection_error(), None, "the session survived");
+    assert!(
+        c.carrier_alive(second),
+        "the arriving carrier is still open"
+    );
+
+    // And it is still serving: a fresh association on that same carrier works.
+    let next = c
+        .open_udp_on(second, "127.0.0.1", 5001, ConnectOpts::default())
+        .unwrap();
+    c.take_output();
+    c.take_carrier_output(second);
+    c.on_carrier_bytes(second, &datagram_frame(next, b"after"))
+        .unwrap();
+    assert_eq!(c.read_datagram(next, &mut buf).unwrap(), Some(5));
+    assert_eq!(&buf[..5], b"after");
+
+    // `DATA` on the same two carriers behaves identically: delivered on the
+    // owner, refused on the capable non-owner with the same code and the same
+    // arriving carrier.
+    let tcp = c.open("example.com", 443, ConnectOpts::default()).unwrap();
+    c.take_output();
+    c.take_carrier_output(second);
+    c.on_bytes(&one(frame::DATA, 0, tcp, b"home")).unwrap();
+    let mut bytes = [0u8; 16];
+    assert_eq!(c.read(tcp, &mut bytes).unwrap(), 4);
+    assert_eq!(&bytes[..4], b"home");
+    c.take_output();
+
+    c.on_carrier_bytes(second, &one(frame::DATA, 0, tcp, b"astray"))
+        .unwrap();
+    assert!(c.take_output().is_empty(), "no delivery, no answer there");
+    let sent = frames(&c.take_carrier_output(second));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, frame::RESET);
+    assert_eq!(sent[0].2, tcp);
+    let reset = u16::from_le_bytes([sent[0].3[0], sent[0].3[1]]);
+    assert_eq!(reset, code::PROTOCOL_VIOLATION);
+    assert_eq!(c.connection_error(), None);
+}
+
+#[test]
 fn a_reliable_carrier_can_be_asked_for_outright() {
     let mut c = settled();
     let second = c.attach_datagram().unwrap();

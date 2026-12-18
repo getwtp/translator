@@ -93,6 +93,21 @@ impl Client {
             self.refuse_stream(id, code::BLOCKED_BY_POLICY);
             return Ok(());
         }
+        // §8.3: an association is pinned to one carrier for life, `DATAGRAM`
+        // included. A capable carrier that does not own the association is
+        // refused exactly where the frame arrived — not dropped, so the peer can
+        // tell "not delivered" from "sent on the wrong carrier" — and the
+        // session survives, as it does for a misbound `DATA` (translator#65).
+        match self.owner(id) {
+            Some(owner) if owner != carrier => {
+                self.refuse_misbound(carrier, id, code::PROTOCOL_VIOLATION);
+                return Ok(());
+            }
+            Some(_) => {}
+            // An unknown id has no carrier to be misbound to; the stream-table
+            // check below answers it `INVALID_STREAM`.
+            None => {}
+        }
         match self.session.stream_kind(id) {
             Some(Kind::Udp) => {}
             // A datagram for a byte stream is a peer that cannot keep its own
