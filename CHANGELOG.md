@@ -19,6 +19,10 @@ release that has shipped the datagram path, from 1.7.0. 1.11.2's section below
 already records it as a known issue at that tag. It was not caught before
 shipping, and nothing in these notes should be read as saying it was.
 
+**Whether your build is affected, in one sentence:** the defect is present in
+`v1.11.2` (`f212106`) and in main after it (`90c1b1e`), and the note's proof is
+the reproducer going from **delivered** to `RESET`.
+
 Measured by the WAYF-194 replay over 5,347 units: off-pin reachability 18.8 %,
 misbound **delivery** 2.7 % — 143 units, every one a `DATAGRAM`, all of one
 class. Across 9,318 replayed units no off-pin `DATA`, `FIN`, `WINDOW` or `RESET`
@@ -45,10 +49,15 @@ host, and the same carrier still exchanging datagrams on a fresh association
 afterwards; `DATA` on the same two carriers behaves identically. Without the
 branch it fails at the answer on the arriving carrier.
 
-Open question, not settled here: whether a misbound datagram should retire the
-association at all, rather than refuse it and leave a legitimate association
-alive. This release matches the `DATA` path, which retires it; the auditor who
-raised #65 has the ruling (translator#69).
+**Settled, not an open question: the association retires.** WAYF-194 has
+recorded its own `Ok(None)` assertion as wrong against §8.3 — a stream-scoped
+frame on a carrier its stream is not pinned to is `RESET PROTOCOL_VIOLATION`,
+the session survives, and the rule applies uniformly across frame types; §4.4
+makes that `RESET` the last frame the id carries. Retiring the association is
+what keeps a peer's carrier mistake visible to the host instead of silent. It is
+verified at `712f4ff` by three checks: the reader sees `PROTOCOL_VIOLATION`, the
+`RESET` is on the arriving carrier with nothing on the owning one, and the
+session opens a second association afterwards.
 
 ## 1.11.2 — 2026-12-17
 
