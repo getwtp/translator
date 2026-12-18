@@ -59,6 +59,14 @@ verified at `712f4ff` by three checks: the reader sees `PROTOCOL_VIOLATION`, the
 `RESET` is on the arriving carrier with nothing on the owning one, and the
 session opens a second association afterwards.
 
+**Known issue, not fixed in this tag: translator#62 is in the 1.11.2 wasm and is
+still in 1.11.3.** A `RESUMED` naming an association traps the instance with a
+bare `unreachable` — `Kind::Udp` never fills `replay`, and `on_resumed` rewinds
+every answered stream — and a follow-up call on the same handle traps too, so
+the host loses the transport and cannot say why. It was driven through the
+released artifact's own `waf_*` exports, not read from source. It has its own
+fix and v1.11.4, stacked on `main`; this release does not carry it.
+
 ## 1.11.2 — 2026-12-17
 
 Credit a client has already earned survives the carrier that would have carried
