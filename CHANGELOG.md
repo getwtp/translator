@@ -1,5 +1,55 @@
 # Changelog
 
+## 1.11.3 — 2026-12-18
+
+A misbound datagram is refused instead of delivered.
+
+**`on_datagram` had no carrier-binding check (translator#65).** §8.3 binds every
+stream-scoped frame to the carrier its stream is pinned to, and `on_data` refuses
+one that arrives elsewhere. The datagram path checked the capability, the stream
+kind and the stream table, then queued the payload — there was no ownership
+branch — so a datagrams-capable carrier that was not the association's owner
+delivered the datagram where §8.3 requires a refusal. The capability check above
+it answers a different question (whether a carrier may carry datagrams at all)
+and never answered this one.
+
+**The defect was in the release, not only in `main`.** #65 is in `v1.11.2`
+(annotated tag `9ada18c` → commit `f212106`) and in `main` after it, and in every
+release that has shipped the datagram path, from 1.7.0. 1.11.2's section below
+already records it as a known issue at that tag. It was not caught before
+shipping, and nothing in these notes should be read as saying it was.
+
+Measured by the WAYF-194 replay over 5,347 units: off-pin reachability 18.8 %,
+misbound **delivery** 2.7 % — 143 units, every one a `DATAGRAM`, all of one
+class. Across 9,318 replayed units no off-pin `DATA`, `FIN`, `WINDOW` or `RESET`
+put a byte at the host. `DATAGRAM` was the one frame type whose binding rule was
+missing, and so the only one a misbound send reached the application through.
+
+A misbound datagram is now refused with `refuse_misbound(..., PROTOCOL_VIOLATION)`:
+the same code and shape the `DATA` path uses, and **on the carrier the datagram
+arrived on** — not the owning carrier, whose peer has nothing to explain — so a
+peer can tell "not delivered" from "you sent it on the wrong carrier". The
+session and the arriving carrier survive, as they do for a misbound `DATA`; the
+association retires with that `RESET`, which is §4.4 either way.
+
+No wire change, no ABI change, no vector moved. `cargo test` (core, fuzz and the
+vendored vectors): 194 passed, 0 failed. `cargo clippy --all-targets -- -D
+warnings` and `cargo fmt --check` clean, and the wasm builds on the pinned
+rustc 1.100.1.
+
+The proof is `a_datagram_on_a_capable_carrier_that_does_not_own_the_association_is_refused`
+in `tests/datagrams.rs`, driven through the wire: delivered on the owning
+carrier; on the capable non-owner one `RESET PROTOCOL_VIOLATION` on that
+carrier's own output, nothing on the owning carrier, nothing queued for the
+host, and the same carrier still exchanging datagrams on a fresh association
+afterwards; `DATA` on the same two carriers behaves identically. Without the
+branch it fails at the answer on the arriving carrier.
+
+Open question, not settled here: whether a misbound datagram should retire the
+association at all, rather than refuse it and leave a legitimate association
+alive. This release matches the `DATA` path, which retires it; the auditor who
+raised #65 has the ruling (translator#69).
+
 ## 1.11.2 — 2026-12-17
 
 Credit a client has already earned survives the carrier that would have carried
