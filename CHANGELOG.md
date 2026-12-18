@@ -1,5 +1,82 @@
 # Changelog
 
+## 1.11.4 — 2026-12-18
+
+A resume that names a UDP association no longer traps the client.
+
+**The resume path rewound every answered stream over a replay buffer only a byte
+stream has (translator#62).** `Kind::Udp` never fills `Stream::replay` — §5.2
+makes a datagram best effort, so nothing sent on an association is
+retransmittable — but `on_resumed` called `rewind_for_resume` for every stream
+the answer named, and that function indexed `replay.drain(at..)` on the byte
+stream's invariant that the buffer covers exactly what was sent. The first
+offset at or above the (empty) buffer's floor was a slice past its end: a panic
+in the crate, and in a module built `panic = "abort"` a bare `unreachable` with
+no code, no message and no stack. The handle was dead afterwards, so a host
+could not even report the session as closed.
+
+**Every release since the client's `RESUME` path shipped carries it.** The path
+arrived in `v1.10.0`, and the defect is present in **`v1.11.2`** and
+**`v1.11.3`**; driving each published `wtp.wasm` through the eleven bytes below
+traps all six released artifacts from `v1.10.0` to `v1.11.3` (verified by
+download and instantiate, not by a local build). In `v1.11.2` the frame traps
+`waf_on_carrier_bytes`, and a second call on the same handle traps too.
+
+**What the fix decides, for both kinds.** A stream that retains nothing to
+resend cannot be rewound, so there are two cases and neither is silent:
+
+- **It owes nothing** (`recv_offset` at or above what this side sent): the
+  association is resumed onto the new carrier without a rewind. There is no
+  buffer to walk and no byte to replay; datagrams already in flight are lost, as
+  §5.2 allows, and nothing is denied.
+- **It owes bytes it cannot produce** (`recv_offset` below what was sent): the
+  stream is refused with `RESET`/`INTERNAL` on the carrier that asked, the
+  association retires, and the session and that carrier survive. That is §7.4's
+  own remedy — "if the replay buffer no longer holds the bytes, the stream ends"
+  — and it is the same code a byte stream gets for a gap below its floor.
+
+The rewind is now total for every kind: the offset a peer chooses is
+bounds-checked against the buffer before anything is drained, so a future
+invariant break is a refusal rather than a trap. No `expect`/`unwrap` remains on
+the path. No wire change, no ABI change, no vector moved.
+
+**The proof is the shipped module, not only the crate API.** Two new tests in
+`tests/discriminator.rs` —
+`a_resume_that_cannot_rewind_an_association_is_refused_rather_than_trapping`
+and `an_association_that_owes_nothing_resumes_without_a_rewind` — pass on the
+fix, and the first fails without it with exactly the release's message:
+`range start index 50 out of range for slice of length 0`. Because the defect
+was in the released artifact, a crate test is necessary and not sufficient: the
+new `tools/wasm-resume-association.mjs` drives a built `wtp.wasm` through its
+own `waf_*` exports (`waf_client_new_flags`, `waf_open_udp`, `waf_write`,
+`waf_attach`, `waf_on_carrier_bytes`) and asserts the same three things from
+outside Rust. It runs in CI against the module the release job publishes, and it
+has a control mode: `--expect-trap` against `v1.11.3`'s own asset reports
+
+```
+ok …/wtp-v1.11.3.wasm: traps, as the defect says — TRAP in waf_on_carrier_bytes: unreachable;
+follow-up also trapped: TRAP in waf_closed_pending: unreachable
+```
+
+while the same mode against the fixed build fails with "expected the RESUMED to
+trap, and it did not" — so the gate can report a failure as well as a pass.
+Against the fixed module:
+
+```
+ok …/wtp.wasm: an association resume with 100 bytes written and recv_offset 50 did not trap;
+RESET INTERNAL to the peer, the association retired, the session alive;
+an association that owes nothing resumed without a rewind
+```
+
+`cargo test` (core, fuzz and the vendored vectors), `cargo clippy --all-targets
+-- -D warnings` and `cargo fmt --check` are clean, and the wasm builds on the
+pinned rustc 1.100.1.
+
+**Not in this release:** the offset a host can still put on an association with
+`waf_write` (a `DATA` on an association is §6.5's violation for the relay to
+refuse, and it stays reachable here) and the relay's half of the same seam
+(posthouse#36).
+
 ## 1.11.3 — 2026-12-18
 
 A misbound datagram is refused instead of delivered.

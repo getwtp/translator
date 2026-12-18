@@ -359,6 +359,14 @@ impl Stream {
     /// received, so those bytes leave the buffer here rather than waiting for a
     /// `WINDOW` that may never come: they are behind the peer, and keeping them
     /// would charge the fresh window for bytes it does not have to carry again.
+    ///
+    /// §5.2, translator#62: an association retains nothing to resend — a
+    /// datagram's loss is not an error, and [`Stream::replay`] is only ever
+    /// filled for a byte stream — so a resume naming it has no buffer to walk.
+    /// `Some(0)` is the whole of what this side owes there; a peer that reports
+    /// less than was sent is owed bytes that cannot be produced again, which is
+    /// `None` for every kind, and `on_resumed` answers that with `RESET
+    /// INTERNAL` (§7.4).
     pub fn rewind_for_resume(&mut self, recv_offset: u32) -> Option<u32> {
         if recv_offset < self.replay_base {
             return None;
@@ -368,7 +376,19 @@ impl Stream {
         if recv_offset >= self.sent_offset {
             return Some(0);
         }
+        if self.kind != Kind::Tcp {
+            // Not a gap the buffer lost: a kind that never fills one has no
+            // bytes above `recv_offset` to hand back, and refusing is the only
+            // answer that does not resume with a hole.
+            return None;
+        }
         let at = (recv_offset - self.replay_base) as usize;
+        if at >= self.replay.len() {
+            // Unreachable while the buffer covers exactly what was sent; total
+            // rather than a slice past its end, because this path is driven by
+            // an offset a peer chooses.
+            return None;
+        }
         let owed: Vec<u8> = self.replay.drain(at..).collect();
         debug_assert_eq!(
             recv_offset as usize + owed.len(),
