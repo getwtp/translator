@@ -39,3 +39,16 @@ is.
 The wasm artifact is attached to every `v*` tag as `wtp.wasm`; pin the tag and
 download the file. From Rust, `wtp` is a crate, and the HTTP client in
 [getwtp/http](https://github.com/getwtp/http) is the reference consumer.
+
+Each `v*` tag also publishes `wtp.names.json` beside `wtp.wasm`. Take both if you
+want a trap named: the runtime reports `wasm-function[1701]` and nothing else,
+and the map is the build's own answer for that index. It holds only for the
+`sha256` it records, because indices move with the compiler.
+
+```sh
+node tools/wasm-names.mjs resolve wtp.names.json 1701
+```
+
+`wtp`'s name section is kept in the binary (28.7 KiB of a 215.7 KiB module) and
+published as a map as well: the section is a convenience for a module you have,
+the file survives being copied into another repository.

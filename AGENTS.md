@@ -37,6 +37,8 @@ cargo test                     # core, fuzz, vectors
 cargo clippy --all-targets     # must be clean; clippy::all is denied
 cargo fmt --check
 cargo build --release --target wasm32-unknown-unknown
+node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtp.wasm dist/wtp.wasm dist/wtp.names.json --keep-name   # the function index -> symbol map
+node tools/wasm-names.mjs probe dist/wtp.wasm dist/wtp.names.json --call waf_dealloc --args 268435440,16   # a trap, resolved
 ```
 
 ## Rules
@@ -52,3 +54,8 @@ cargo build --release --target wasm32-unknown-unknown
 6. **Commits**: imperative subject under ~70 characters, body explains why,
    always pushed. Tags `v*` publish `wtp.wasm` as a release asset, which is what
    consumers pin.
+7. **A release names its functions and its compiler.** `wtp.names.json` ships
+   beside `wtp.wasm`, and the release body carries the `rustc -Vv`, the
+   toolchain in force, the flags and every asset's sha256. A trap names an index
+   the binary cannot resolve, and a binary whose compiler is unrecorded cannot
+   be rebuilt; both make a release unanswerable.
