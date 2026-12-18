@@ -1,0 +1,12 @@
+# The compiler the published assets were built with.
+#
+# A release is only reproducible against this exact version: the same source
+# under a different rustc produces a different module, and a module nobody can
+# rebuild is a module whose traps nobody can read. Do not float this to
+# `stable` — moving it is a commit that says the next release was built with it.
+# See "Rebuilding a release" in README.md.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]

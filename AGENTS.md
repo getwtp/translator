@@ -58,4 +58,7 @@ node tools/wasm-names.mjs probe dist/wtp.wasm dist/wtp.names.json --call waf_dea
    beside `wtp.wasm`, and the release body carries the `rustc -Vv`, the
    toolchain in force, the flags and every asset's sha256. A trap names an index
    the binary cannot resolve, and a binary whose compiler is unrecorded cannot
-   be rebuilt; both make a release unanswerable.
+   be rebuilt; both make a release unanswerable. The compiler is
+   `rust-toolchain.toml`'s pin, never the runner's default: moving it is a
+   commit that says which release was built with the new one, and README.md
+   carries the commands that rebuild the published asset.

@@ -52,3 +52,26 @@ node tools/wasm-names.mjs resolve wtp.names.json 1701
 `wtp`'s name section is kept in the binary (28.7 KiB of a 215.7 KiB module) and
 published as a map as well: the section is a convenience for a module you have,
 the file survives being copied into another repository.
+
+## Rebuilding a release
+
+The compiler is pinned in [rust-toolchain.toml](rust-toolchain.toml): rustup
+installs that version, `clippy`, `rustfmt` and `wasm32-unknown-unknown` on the
+first `cargo` command, and CI refuses to build on any other. So a published
+asset can be rebuilt from its tag instead of only on the runner that happened
+to make it. `v1.11.2` is **220,845 bytes**, sha256
+`3ecfb33e09db1b942ba771a783c8556bd13928fe380de38e3d73128b51f3893d`. Three
+commands at the tag rebuild it, and the last must print that digest:
+
+```sh
+git checkout v1.11.2 && git checkout main -- tools/wasm-names.mjs   # this tag predates the map tool
+cargo build --release --target wasm32-unknown-unknown
+node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtp.wasm dist/wtp.wasm dist/wtp.names.json --keep-name && sha256sum dist/wtp.wasm
+```
+
+What the bytes depend on is the compiler, the target, the flags and the host:
+`rustc 1.100.1`, `wasm32-unknown-unknown`, the default release profile, no
+`RUSTFLAGS` — and `x86_64-unknown-linux-gnu`, which is what CI runs. The same
+rustc on Windows embeds `\`-separated source paths where this module has `/`,
+which is 220,844 bytes and a different digest, so rebuild on Linux. A tag needs
+no toolchain installation of its own: the pin travels with the checkout.
