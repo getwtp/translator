@@ -27,6 +27,19 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo build --release --target wasm32-unknown-unknown
+      - name: Take the name map out of the build, and prove a trap resolves
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtp.wasm dist/wtp.wasm dist/wtp.names.json --keep-name
+          node tools/wasm-names.mjs probe dist/wtp.wasm dist/wtp.names.json --call waf_dealloc --args 268435440,16
+      - name: Keep the pair where a maintainer can fetch it
+        uses: actions/upload-artifact@v4
+        with:
+          name: wtp-names
+          path: dist/
+          if-no-files-found: error
+
 
   wire32:
     name: wire tests on a 32-bit target (i686, where usize wraps)
@@ -42,7 +55,7 @@ jobs:
       - run: cargo test --test wire --target i686-unknown-linux-gnu
 
   release:
-    name: publish wtp.wasm for the tag
+    name: publish wtp.wasm and wtp.names.json for the tag
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test
     runs-on: ubuntu-latest
@@ -61,14 +74,83 @@ jobs:
           echo "tag $GITHUB_REF_NAME is the crate's version"
       - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --target wasm32-unknown-unknown
-      - name: Attach the wasm to the release
+      - name: Record the toolchain before building with it
+        run: |
+          {
+            echo "### Build environment"
+            echo '```'
+            rustup show active-toolchain
+            rustc -Vv
+            echo
+            if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
+              echo "toolchain file:"
+              cat rust-toolchain.toml rust-toolchain 2>/dev/null || true
+            else
+              echo "toolchain file: none, the job uses the rustup default named above"
+            fi
+            echo
+            echo "cargo build --release --target wasm32-unknown-unknown"
+            echo "RUSTFLAGS=(none)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build, take the name map out of the build, and prove a trap resolves
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo build --release --target wasm32-unknown-unknown
+          node tools/wasm-names.mjs emit target/wasm32-unknown-unknown/release/wtp.wasm dist/wtp.wasm dist/wtp.names.json --keep-name
+          node tools/wasm-names.mjs probe dist/wtp.wasm dist/wtp.names.json --call waf_dealloc --args 268435440,16
+      - name: Attach the wasm, its name map, and what built them
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          notes="$(mktemp)"
+          version="${GITHUB_REF_NAME#v}"
+          {
+            echo "Built from the tag by CI."
+            echo
+            awk -v v="$version" '
+              { mine = (index($0, "## " v) == 1) && (substr($0, 4 + length(v), 1) !~ /[0-9]/) }
+              mine { inside = 1 }
+              inside && /^## / && !mine { exit }
+              inside { print }
+            ' CHANGELOG.md
+            echo
+            echo "## Build"
+            echo
+            echo "- rustc: \`$(rustc -V)\`"
+            echo "- toolchain in force: \`$(rustup show active-toolchain | cut -d' ' -f1)\`$( [ -f rust-toolchain.toml ] || [ -f rust-toolchain ] && echo ", from this repository's toolchain file" || echo ", no toolchain file in this repository")"
+            echo "- flags: \`cargo build --release --target wasm32-unknown-unknown\`, no overrides"
+            echo "- module: $(node -e 'const m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(`${m.functions} functions (${m.imports} imported), ${m.named} named, name section ${m.name_section_in_module ? "kept in the module" : "published as the sibling map only"}`)' dist/wtp.names.json)"
+            echo
+            echo '```'
+            rustc -Vv
+            echo '```'
+            echo
+            echo "## Assets"
+            echo
+            echo "| asset | bytes | sha256 |"
+            echo "|---|---|---|"
+            for f in dist/wtp.wasm dist/wtp.names.json; do
+              printf '| `%s` | %s | `%s` |\n' "$(basename "$f")" "$(wc -c <"$f")" "$(sha256sum "$f" | cut -d' ' -f1)"
+            done
+            echo
+            echo "## Reading a trap"
+            echo
+            echo "A trap names a function index and nothing else:"
+            echo "\`RuntimeError: unreachable at wasm://wasm/00266d6e:wasm-function[1701]\`."
+            echo "\`wtp.names.json\` is the build's own answer for that index — taken from the"
+            echo "same compiler run as the bytes above, and only valid for the sha256 beside it:"
+            echo
+            echo '```sh'
+            echo "node tools/wasm-names.mjs resolve wtp.names.json 1701"
+            echo '```'
+          } >"$notes"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "release $GITHUB_REF_NAME already exists; attaching the wasm to it"
+            echo "release $GITHUB_REF_NAME already exists; documenting the build on it"
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$notes"
           else
-            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "Built from the tag by CI."
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes"
           fi
-          gh release upload "$GITHUB_REF_NAME" target/wasm32-unknown-unknown/release/wtp.wasm --clobber
+          gh release upload "$GITHUB_REF_NAME" dist/wtp.wasm dist/wtp.names.json --clobber
